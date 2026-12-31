@@ -149,6 +149,26 @@ import { TreasuryManagementPanel } from './TreasuryManagementPanel';
 import { DisbursementCentrePanel } from './DisbursementCentrePanel';
 import { CompanionAppsHubCard } from './CompanionAppsHubCard';
 
+function formatAutoReconcileNote(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed.startsWith('{')) return trimmed;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: string;
+      operationType?: string;
+      path?: string | null;
+    };
+    const errMsg = parsed.error || 'Permission denied.';
+    if (/missing or sufficient permissions/i.test(errMsg)) {
+      const target = parsed.path ? ` (${parsed.operationType || 'update'} on ${parsed.path})` : '';
+      return `Permission denied${target}. Confirm your account is an approved Treasurer and the latest Firestore rules are deployed, or verify this payment manually below.`;
+    }
+    return parsed.path ? `${errMsg} (${parsed.path})` : errMsg;
+  } catch {
+    return trimmed;
+  }
+}
+
 interface TreasurerWorkspaceProps {
   currentUser: UserAccount;
   allUsers?: UserAccount[];
@@ -2407,7 +2427,7 @@ export function TreasurerWorkspace({
         </div>
       </div>
 
-      {/* Direct Android Companion App Downloads (Allies Treasurer v1.1.5 & AllyMember v1.3.4) */}
+      {/* Direct Android Companion App Downloads (Allies Treasurer v1.1.5 & AllyMember v1.3.5) */}
       <CompanionAppsHubCard
         userRole={currentUser.role}
         title="Companion Android Apps (Allies Treasurer & AllyMember)"
@@ -3013,8 +3033,8 @@ export function TreasurerWorkspace({
                             </div>
                           )}
                           {autoReconcileErrors[reqId] && (
-                            <div className="mt-1 px-2.5 py-1.5 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200">
-                              Auto-post note: {autoReconcileErrors[reqId]}
+                            <div className="mt-1 px-2.5 py-1.5 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 break-words">
+                              Auto-post note: {formatAutoReconcileNote(autoReconcileErrors[reqId])}
                             </div>
                           )}
                         </div>
@@ -3469,8 +3489,8 @@ export function TreasurerWorkspace({
                             </div>
                           )}
                           {autoReconcileErrors[subId] && (
-                            <div className="text-[11px] text-amber-900 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded px-2 py-1">
-                              Auto-reconcile note: {autoReconcileErrors[subId]}
+                            <div className="text-[11px] text-amber-900 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded px-2 py-1 break-words">
+                              Auto-reconcile note: {formatAutoReconcileNote(autoReconcileErrors[subId])}
                             </div>
                           )}
                         </div>

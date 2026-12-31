@@ -25,7 +25,7 @@ import {
 
 export const PORTAL_URL = 'https://success-allies-2026-za.web.app';
 export const ALLY_MEMBER_APK_URL =
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.4/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.5/AllyMember.apk';
 
 export interface SavaSmsRecommendation {
   eventKey: string;

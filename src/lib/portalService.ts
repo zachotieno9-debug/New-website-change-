@@ -4875,7 +4875,7 @@ export async function fetchAuthoritativePaymentConfig(): Promise<PaymentConfigRe
 const configuredApkUrl = ((typeof import.meta !== 'undefined' && import.meta.env?.VITE_ALLY_MEMBER_APK_URL) || '').trim();
 export const ALLY_MEMBER_APK_URL =
   configuredApkUrl ||
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.4/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.5/AllyMember.apk';
 
 export function isAllyMemberApkConfigured(): boolean {
   return ALLY_MEMBER_APK_URL.startsWith('https://');
@@ -5525,10 +5525,8 @@ export async function finalizeMatchedPaymentRequestAsVerified(params: {
   }
 
   const safeActorName = ensureSafeActorName(params.actor.displayName);
-  const auditRef = makeAuditRef();
   try {
-    const batch = writeBatch(db);
-    batch.update(reqRef, {
+    await updateDoc(reqRef, {
       status: 'verified',
       reconciliationStatus: 'verified_posted',
       mpesaCode: cleanCode,
@@ -5539,7 +5537,13 @@ export async function finalizeMatchedPaymentRequestAsVerified(params: {
       postedEntityId: clamp(params.postedEntityId, 128),
       updatedAt: serverTimestamp(),
     });
-    batch.set(auditRef, {
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `paymentRequests/${req.id}`);
+  }
+
+  try {
+    const auditRef = makeAuditRef();
+    await setDoc(auditRef, {
       action: 'PAYMENT_REQUEST_VERIFIED',
       entityType: 'paymentRequest',
       entityId: req.id,
@@ -5553,9 +5557,8 @@ export async function finalizeMatchedPaymentRequestAsVerified(params: {
       actorRole: params.actor.role,
       createdAt: serverTimestamp(),
     });
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `paymentRequests/${req.id}`);
+  } catch (auditErr) {
+    console.warn(`Could not append auditLogs entry for paymentRequests/${req.id}`, auditErr);
   }
 
   await syncStandardPaymentDocNonFatal(req.id, {
@@ -5859,11 +5862,9 @@ export async function verifyAndPostPaymentRequest(params: {
     postedEntityId = txId;
   }
 
-  const auditRef = makeAuditRef();
   const safeActorName = ensureSafeActorName(params.actor.displayName);
   try {
-    const batch = writeBatch(db);
-    batch.update(reqRef, {
+    await updateDoc(reqRef, {
       status: 'verified',
       reconciliationStatus: 'verified_posted',
       mpesaCode: cleanCode,
@@ -5874,7 +5875,13 @@ export async function verifyAndPostPaymentRequest(params: {
       postedEntityId: clamp(postedEntityId, 128),
       updatedAt: serverTimestamp(),
     });
-    batch.set(auditRef, {
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `paymentRequests/${req.id}`);
+  }
+
+  try {
+    const auditRef = makeAuditRef();
+    await setDoc(auditRef, {
       action: 'PAYMENT_REQUEST_VERIFIED',
       entityType: 'paymentRequest',
       entityId: req.id,
@@ -5887,9 +5894,8 @@ export async function verifyAndPostPaymentRequest(params: {
       actorRole: params.actor.role,
       createdAt: serverTimestamp(),
     });
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `paymentRequests/${req.id}`);
+  } catch (auditErr) {
+    console.warn(`Could not append auditLogs entry for paymentRequests/${req.id}`, auditErr);
   }
 
   // Secondary updates run in isolated try/catch blocks so a legacy attendance doc

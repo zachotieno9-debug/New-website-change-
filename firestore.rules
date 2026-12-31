@@ -2859,9 +2859,10 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           (
+            ('memberUid' in existing()) &&
+            existing().memberUid == request.auth.uid &&
             isApprovedUser() &&
             isValidPaymentRequest(incoming()) &&
-            existing().memberUid == request.auth.uid &&
             existing().status in ['initiated', 'awaiting_verification'] &&
             (!('paymentProvider' in existing()) || incoming().paymentProvider == existing().paymentProvider) &&
             (!('requestCreatedAtIso' in existing()) || incoming().requestCreatedAtIso == existing().requestCreatedAtIso) &&

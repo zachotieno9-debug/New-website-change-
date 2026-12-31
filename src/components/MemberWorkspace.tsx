@@ -2365,7 +2365,7 @@ export function MemberWorkspace({
                   <span>
                     Need the companion dialer for automatic <strong className="text-[#14231B] dark:text-[#EAF2EC]">*334#</strong> background payments? Download{' '}
                     <strong className="text-[#14231B] dark:text-[#EAF2EC]">
-                      AllyMember {allyMemberStatus.latestVersionName || 'v1.3.4'}
+                      AllyMember {allyMemberStatus.latestVersionName || 'v1.3.5'}
                     </strong>{' '}
                     for Android.
                   </span>
@@ -2378,7 +2378,7 @@ export function MemberWorkspace({
                   className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold whitespace-nowrap shrink-0"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  Download AllyMember APK ({allyMemberStatus.latestVersionName || 'v1.3.4'})
+                  Download AllyMember APK ({allyMemberStatus.latestVersionName || 'v1.3.5'})
                 </a>
               </div>
             )}

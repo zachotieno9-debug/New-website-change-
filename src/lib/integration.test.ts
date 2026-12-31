@@ -9224,9 +9224,9 @@ test('excludes zachotieno9 member duplicate alias from counts, payments, attenda
   assert.ok(connectRoutesSrc.includes('.filter((m) => !isExcludedDuplicateMemberAccount(m))'));
 });
 
-test('Companion APKs & Payment Launch: AllyMember v1.3.4 + AlliesTreasurer v1.1.5 manifests and *334# overlay permissions', () => {
+test('Companion APKs & Payment Launch: AllyMember v1.3.5 + AlliesTreasurer v1.1.5 manifests and *334# overlay permissions', () => {
   const allyApkUrl =
-    'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.4/AllyMember.apk';
+    'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.5/AllyMember.apk';
   const treasurerApkUrl =
     'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.5/AlliesTreasurer.apk';
 
@@ -9236,7 +9236,7 @@ test('Companion APKs & Payment Launch: AllyMember v1.3.4 + AlliesTreasurer v1.1.
   const allyManifest = JSON.parse(
     readFileSync(resolve(process.cwd(), 'public/downloads/ally-member-version.json'), 'utf-8')
   );
-  assert.equal(allyManifest.versionName, '1.3.4');
+  assert.equal(allyManifest.versionName, '1.3.5');
   assert.equal(allyManifest.apkUrl, allyApkUrl);
   assert.equal(allyManifest.downloadUrl, allyApkUrl);
 
