@@ -1051,6 +1051,30 @@ export function SecretaryWorkspace({
         </div>
       </div>
 
+      {treasuryCommands.some(
+        (c) => c.commandType === 'WITHDRAW_FROM_MSHWARI' && c.status === 'AWAITING_APPROVAL'
+      ) &&
+        tab !== 'treasury_approvals' && (
+          <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-[#241B0D] border border-amber-300 dark:border-amber-800/70 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950 dark:text-amber-100">
+            <div>
+              <strong>M-Shwari Withdrawal Approval Needed:</strong>{' '}
+              {
+                treasuryCommands.filter(
+                  (c) => c.commandType === 'WITHDRAW_FROM_MSHWARI' && c.status === 'AWAITING_APPROVAL'
+                ).length
+              }{' '}
+              withdrawal request(s) awaiting your Approve or Reject decision.
+            </div>
+            <button
+              type="button"
+              onClick={() => setTab('treasury_approvals')}
+              className="px-3.5 py-2 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold cursor-pointer"
+            >
+              Approve / Reject Now
+            </button>
+          </div>
+        )}
+
       {tab === 'meetings' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <form
@@ -2159,10 +2183,31 @@ export function SecretaryWorkspace({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
+                onClick={() => {
+                  const today = getTodayNairobiIso();
+                  setEditingAgenda({
+                    meetingNumber: `SA-EMERG-${today.replace(/-/g, '').slice(2)}`,
+                    date: today,
+                    startEatTime: '21:10 EAT',
+                    title: '',
+                    phaseLabel: 'Emergency Meeting Agenda',
+                    pointsText:
+                      'Opening prayer and attendance\nEmergency matter briefing\nResolution and action items',
+                    expectedDecisionOutput: '',
+                    isCustom: true,
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 min-h-[42px] rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
+              >
+                <CalendarPlus className="w-3.5 h-3.5" />
+                + Emergency Agenda
+              </button>
+              <button
+                type="button"
                 onClick={() =>
                   setEditingAgenda({
                     meetingNumber: `SA-CUST-${String(Math.max(1, mergedAgendas.length - APPROVED_2027_MEETINGS.length + 1)).padStart(2, '0')}`,
-                    date: '2027-01-11',
+                    date: getTodayNairobiIso(),
                     startEatTime: '21:10 EAT',
                     title: '',
                     phaseLabel: 'Custom Secretary Agenda',

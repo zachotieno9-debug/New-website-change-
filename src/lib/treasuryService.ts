@@ -18,6 +18,8 @@ import type {
   DisbursementDistributionMode,
   DisbursementItemRecord,
   GroupConfig,
+  PayoutPhoneConfirmationRecord,
+  PayoutPhoneConfirmationStatus,
   ReconciliationSnapshotRecord,
   ReversalOriginalEntityType,
   ReversalRequestRecord,
@@ -964,6 +966,55 @@ export async function recordConfirmedTreasuryBalance(params: {
   });
 }
 
+export async function syncVerifiedMpesaBalanceAfterPosting(params: {
+  actor: UserAccount;
+  deltaKes: number;
+  source: string;
+  mpesaCode?: string;
+  commandId?: string;
+  baselinePendingMpesaKes?: number;
+}): Promise<void> {
+  if (
+    params.actor.role !== 'treasurer' &&
+    params.actor.role !== 'assistant_treasurer' &&
+    params.actor.role !== 'admin'
+  ) {
+    return;
+  }
+  const delta = roundKes(params.deltaKes);
+  if (delta === 0) return;
+
+  const ref = doc(db, 'treasuryAccounts', 'mpesa_main');
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      const existing = snap.exists() ? (snap.data() as TreasuryAccountRecord) : null;
+      const baseBal = existing?.hasConfirmedBalance
+        ? Number(existing.confirmedBalanceKes) || 0
+        : Math.max(0, Number(params.baselinePendingMpesaKes) || 0);
+      const nextBal = roundKes(Math.max(0, baseBal + delta));
+
+      tx.set(ref, {
+        accountId: 'mpesa_main',
+        accountLabel: 'M-Pesa Main Account',
+        confirmedBalanceKes: nextBal,
+        hasConfirmedBalance: true,
+        source: (params.source || 'Allies Treasurer Verified Inflow').trim().slice(0, 120),
+        lastConfirmedAtIso: nowIso(),
+        confirmedByUid: params.actor.uid,
+        confirmedByName: params.actor.displayName.slice(0, 80),
+        lastInquiryStatus: 'confirmed',
+        lastWarning: '',
+        lastCommandId: params.commandId || existing?.lastCommandId || '',
+        lastMpesaCode: normalizeMpesaCode(params.mpesaCode) || existing?.lastMpesaCode || '',
+        updatedAt: serverTimestamp(),
+      });
+    });
+  } catch (err) {
+    console.warn('Non-fatal M-Pesa balance sync warning:', err);
+  }
+}
+
 export async function recordVerifiedTreasuryCommandResult(params: {
   commandId: string;
   actor: UserAccount;
@@ -1078,6 +1129,7 @@ export async function recordVerifiedTreasuryCommandResult(params: {
           accountId: 'mshwari_savings',
           confirmedBalanceKes: params.reportedBalanceKes,
           source: `Confirmed M-Shwari Inquiry (${params.commandId})`,
+          mpesaCode: params.verifiedMpesaCode,
           commandId: params.commandId,
         });
       } else if (params.outcome === 'FAILED') {
@@ -1088,6 +1140,42 @@ export async function recordVerifiedTreasuryCommandResult(params: {
           source: `Failed Inquiry (${params.commandId})`,
           commandId: params.commandId,
           inquiryFailedWarning: params.note || 'M-Shwari balance inquiry failed. Prior confirmed balance retained.',
+        });
+      }
+    } else if (c.commandType === 'DEPOSIT_TO_MSHWARI' && params.outcome === 'COMPLETED') {
+      await syncVerifiedMpesaBalanceAfterPosting({
+        actor: params.actor,
+        deltaKes: -c.amountKes,
+        source: `M-Shwari Deposit (${params.commandId})`,
+        mpesaCode: params.verifiedMpesaCode,
+        commandId: params.commandId,
+      });
+      if (typeof params.reportedBalanceKes === 'number' && params.reportedBalanceKes >= 0) {
+        await recordConfirmedTreasuryBalance({
+          actor: params.actor,
+          accountId: 'mshwari_savings',
+          confirmedBalanceKes: params.reportedBalanceKes,
+          source: `M-Shwari Deposit SMS (${params.commandId})`,
+          mpesaCode: params.verifiedMpesaCode,
+          commandId: params.commandId,
+        });
+      }
+    } else if (c.commandType === 'WITHDRAW_FROM_MSHWARI' && params.outcome === 'COMPLETED') {
+      await syncVerifiedMpesaBalanceAfterPosting({
+        actor: params.actor,
+        deltaKes: c.amountKes,
+        source: `M-Shwari Withdrawal (${params.commandId})`,
+        mpesaCode: params.verifiedMpesaCode,
+        commandId: params.commandId,
+      });
+      if (typeof params.reportedBalanceKes === 'number' && params.reportedBalanceKes >= 0) {
+        await recordConfirmedTreasuryBalance({
+          actor: params.actor,
+          accountId: 'mshwari_savings',
+          confirmedBalanceKes: params.reportedBalanceKes,
+          source: `M-Shwari Withdrawal SMS (${params.commandId})`,
+          mpesaCode: params.verifiedMpesaCode,
+          commandId: params.commandId,
         });
       }
     }
@@ -1743,4 +1831,157 @@ export async function recordMshwariInterestEarned(params: {
 
   return txId;
 }
+
+// =============================================================================
+// Part G: Annual Disbursement Payout Phone Confirmations
+// =============================================================================
+
+export function subscribePayoutPhoneConfirmations(
+  user: UserAccount,
+  onData: (rows: PayoutPhoneConfirmationRecord[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const isOversight =
+    user.role === 'treasurer' ||
+    user.role === 'assistant_treasurer' ||
+    user.role === 'chairperson' ||
+    user.role === 'secretary' ||
+    user.role === 'admin';
+  const q = isOversight
+    ? collection(db, 'payoutPhoneConfirmations')
+    : query(collection(db, 'payoutPhoneConfirmations'), where('memberUid', '==', user.uid));
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as PayoutPhoneConfirmationRecord),
+      }));
+      onData(list);
+    },
+    (err) => {
+      if (onError) onError(err);
+      else console.warn('payoutPhoneConfirmations subscription error:', err);
+    }
+  );
+}
+
+export async function saveMemberPayoutPhoneConfirmation(params: {
+  member: UserAccount;
+  status: PayoutPhoneConfirmationStatus;
+  confirmedPhone: string;
+  previousPhone: string;
+  note?: string;
+}): Promise<void> {
+  const cleanPhone = String(params.confirmedPhone || '').replace(/[^\d+]/g, '').trim();
+  if (cleanPhone.length < 9 || cleanPhone.length > 16) {
+    throw new Error('Enter a valid active M-Pesa phone number (e.g. 07XXXXXXXX or +2547XXXXXXXX).');
+  }
+  const confirmedAtIso = nowIso();
+  const payload = {
+    memberUid: params.member.uid,
+    memberName: (params.member.displayName || 'Member').slice(0, 80),
+    memberCode: (params.member.memberCode || '').slice(0, 32),
+    status: params.status,
+    confirmedPhone: cleanPhone.slice(0, 24),
+    previousPhone: String(params.previousPhone || '').slice(0, 24),
+    note: String(params.note || '').trim().slice(0, 240),
+    confirmedAtIso,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'payoutPhoneConfirmations', params.member.uid), payload);
+    // Keep member's private profile phone in sync when they update their payout phone number
+    if (params.status === 'updated') {
+      try {
+        await setDoc(
+          doc(db, 'users', params.member.uid, 'private', 'profile'),
+          {
+            phone: cleanPhone.slice(0, 24),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch (profileErr) {
+        console.warn('Non-fatal private profile phone sync warning:', profileErr);
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `payoutPhoneConfirmations/${params.member.uid}`);
+  }
+
+  await notifyUsersByRoles({
+    roles: ['treasurer', 'assistant_treasurer', 'chairperson', 'admin'],
+    sender: { uid: params.member.uid, name: params.member.displayName },
+    category: 'system',
+    title:
+      params.status === 'verified'
+        ? `Payout Phone Verified: ${params.member.displayName}`
+        : `Payout Phone Updated: ${params.member.displayName}`,
+    message:
+      params.status === 'verified'
+        ? `${params.member.displayName} confirmed their disbursement M-Pesa phone number (${cleanPhone}) is active and verified.`
+        : `${params.member.displayName} rejected the previous number (${params.previousPhone || 'N/A'}) and updated their disbursement M-Pesa phone to ${cleanPhone}.`,
+    relatedEntityType: 'disbursement_phone_confirm',
+    relatedEntityId: params.member.uid,
+    dedupePrefix: `PHONE_CONF_${params.member.uid}_${params.status}_${Date.now()}`,
+    excludeUid: params.member.uid,
+  });
+}
+
+export async function notifyMembersForDisbursementPhoneConfirmation(params: {
+  actor: UserAccount;
+  recipients: Array<{ uid: string; displayName: string; phone: string; eligibleSavingsKes: number }>;
+}): Promise<number> {
+  if (
+    params.actor.role !== 'treasurer' &&
+    params.actor.role !== 'assistant_treasurer' &&
+    params.actor.role !== 'admin'
+  ) {
+    throw new Error('Only the Treasurer may send payout phone confirmation notices.');
+  }
+
+  const valid = params.recipients.filter((r) => r.uid && r.eligibleSavingsKes > 0);
+  if (valid.length === 0) {
+    throw new Error('No eligible members with positive individual savings balances found.');
+  }
+
+  const dateStamp = getTodayNairobiIso();
+  const batch = writeBatch(db);
+  for (const r of valid) {
+    const notifId = `NTF-PHC-${dateStamp}-${r.uid}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+    batch.set(doc(db, 'notifications', notifId), {
+      targetUid: r.uid,
+      targetRole: 'member',
+      senderUid: params.actor.uid,
+      senderName: params.actor.displayName,
+      category: 'system',
+      title: 'Confirm Your Disbursement Phone Number',
+      message: `Hello ${r.displayName}, please confirm whether ${r.phone || 'the phone number on your Profile & Security tab'} should receive your upcoming annual savings disbursement (${formatKes(r.eligibleSavingsKes)}). Open your dashboard to tap Verified or update your number.`,
+      relatedEntityType: 'disbursement_phone_confirm',
+      relatedEntityId: r.uid,
+      dedupeKey: `PHC_${dateStamp}_${r.uid}`.slice(0, 128),
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+  }
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'notifications');
+  }
+
+  await writeOfficerAuditLog({
+    action: 'DISBURSEMENT_PHONE_CONFIRM_SENT',
+    entityType: 'disbursement_batch',
+    entityId: dateStamp,
+    summary: `Sent payout phone confirmation notice to ${valid.length} member(s) for annual savings disbursement.`,
+    actor: { uid: params.actor.uid, name: params.actor.displayName, role: params.actor.role },
+  });
+
+  return valid.length;
+}
+
 

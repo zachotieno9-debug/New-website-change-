@@ -18,7 +18,11 @@ import type {
   GroupConfig,
   LedgerTransaction,
   LoanRecord,
+  PayoutPhoneConfirmationRecord,
   RepaymentRecord,
+  TreasuryAccountRecord,
+  TreasuryCommandRecord,
+  TreasurerSubmissionRecord,
   UserAccount,
 } from '../types/portal';
 import {
@@ -29,6 +33,8 @@ import {
 import { filterCountedApprovedMembers } from '../lib/memberVisibility';
 import {
   DISBURSEMENT_INTER_PAYMENT_DELAY_SECONDS,
+  computeDisbursementFundingReadiness,
+  computeVerifiedMpesaHoldingForMshwariDeposit,
   isLoanDisbursementWindowOpen,
   resolveMemberDisbursementLifecycle,
   roundKes,
@@ -38,16 +44,27 @@ import {
   confirmDisbursementItemResult,
   createLoanDisbursementItem,
   createSavingsDisbursementBatch,
+  notifyMembersForDisbursementPhoneConfirmation,
 } from '../lib/treasuryService';
-import { markExternalAppLaunchWindow } from '../lib/portalService';
+import {
+  getAlliesTreasurerUssdSteps,
+  markExternalAppLaunchWindow,
+  normalizeKenyanMpesaPhone,
+} from '../lib/portalService';
 
 export function buildAllyTreasurerDisburseUri(params: {
   batchId: string;
   batchType: 'savings' | 'loan';
   totalAmountKes: number;
   recipientCount: number;
+  recipientPhone?: string;
   spacingSeconds?: number;
 }): string {
+  const ussdSteps = getAlliesTreasurerUssdSteps({
+    commandType: params.batchType === 'loan' ? 'DISBURSE_LOAN' : 'DISBURSE_SAVINGS',
+    amountKes: params.totalAmountKes,
+    recipientPhone: params.recipientPhone,
+  });
   const qs = new URLSearchParams({
     action: 'disburse',
     batchId: params.batchId,
@@ -56,6 +73,8 @@ export function buildAllyTreasurerDisburseUri(params: {
     recipientCount: String(params.recipientCount),
     spacingSeconds: String(params.spacingSeconds ?? DISBURSEMENT_INTER_PAYMENT_DELAY_SECONDS),
     ussd: '*334#',
+    ussdSteps: JSON.stringify(ussdSteps),
+    steps: ussdSteps.join(','),
     mode: 'background_overlay',
     backgroundMode: 'true',
     autoDial: 'true',
@@ -67,6 +86,9 @@ export function buildAllyTreasurerDisburseUri(params: {
     pinEntry: 'manual_treasurer_only',
     portal: 'https://success-allies-2026-za.web.app',
   });
+  if (params.recipientPhone?.trim()) {
+    qs.set('recipientPhone', normalizeKenyanMpesaPhone(params.recipientPhone) || params.recipientPhone.trim());
+  }
   return `allytreasurer://disburse?${qs.toString().replace(/\+/g, '%20')}`;
 }
 
@@ -120,6 +142,10 @@ interface DisbursementCentrePanelProps {
   disbursementBatches: DisbursementBatchRecord[];
   disbursementItems: DisbursementItemRecord[];
   memberPhonesByUid?: Record<string, string>;
+  treasuryAccounts?: TreasuryAccountRecord[];
+  treasuryCommands?: TreasuryCommandRecord[];
+  treasurerSubmissions?: TreasurerSubmissionRecord[];
+  payoutPhoneConfirmations?: PayoutPhoneConfirmationRecord[];
   onNotify?: (kind: 'success' | 'error', text: string) => void;
 }
 
@@ -135,6 +161,10 @@ export const DisbursementCentrePanel: React.FC<DisbursementCentrePanelProps> = (
   disbursementBatches,
   disbursementItems,
   memberPhonesByUid = {},
+  treasuryAccounts = [],
+  treasuryCommands = [],
+  treasurerSubmissions = [],
+  payoutPhoneConfirmations = [],
   onNotify,
 }) => {
   const [subMode, setSubMode] = useState<'savings' | 'loans'>('savings');
@@ -149,6 +179,7 @@ export const DisbursementCentrePanel: React.FC<DisbursementCentrePanelProps> = (
   const [itemCodes, setItemCodes] = useState<Record<string, string>>({});
   const [itemNotes, setItemNotes] = useState<Record<string, string>>({});
   const [lastBatchLaunchUri, setLastBatchLaunchUri] = useState<string>('');
+  const [confirmPhoneNoticeOpen, setConfirmPhoneNoticeOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
 
@@ -172,6 +203,14 @@ export const DisbursementCentrePanel: React.FC<DisbursementCentrePanelProps> = (
     [transactions, loans, repayments, contributions]
   );
 
+  const phoneConfByUid = useMemo(() => {
+    const map = new Map<string, PayoutPhoneConfirmationRecord>();
+    for (const c of payoutPhoneConfirmations) {
+      map.set(c.memberUid, c);
+    }
+    return map;
+  }, [payoutPhoneConfirmations]);
+
   const memberRows = useMemo(() => {
     return filterCountedApprovedMembers(directory)
       .map((m) => {
@@ -183,20 +222,91 @@ export const DisbursementCentrePanel: React.FC<DisbursementCentrePanelProps> = (
           repayments,
           attendance
         );
-        const profilePhone = (memberPhonesByUid[m.uid] || '').trim();
+        const conf = phoneConfByUid.get(m.uid);
+        const profilePhone = (conf?.confirmedPhone || memberPhonesByUid[m.uid] || '').trim();
         return {
           ...m,
           eligibleSavingsKes: Math.max(0, sum.individualSavingsBalanceKes),
           phone: profilePhone,
           hasValidPhone: profilePhone.length >= 9,
+          phoneConfirmationStatus: conf?.status || 'pending',
         };
       });
-  }, [directory, transactions, contributions, loans, repayments, attendance, memberPhonesByUid]);
+  }, [directory, transactions, contributions, loans, repayments, attendance, memberPhonesByUid, phoneConfByUid]);
 
   const eligibleMembers = useMemo(
     () => memberRows.filter((m) => m.eligibleSavingsKes > 0),
     [memberRows]
   );
+
+  const mpesaHolding = useMemo(
+    () =>
+      computeVerifiedMpesaHoldingForMshwariDeposit({
+        contributions,
+        transactions,
+        treasuryCommands,
+        treasurerSubmissions,
+      }),
+    [contributions, transactions, treasuryCommands, treasurerSubmissions]
+  );
+
+  const mshwariAcc = useMemo(
+    () => treasuryAccounts.find((a) => a.accountId === 'mshwari_savings'),
+    [treasuryAccounts]
+  );
+
+  const pendingApprovedWithdrawalKes = useMemo(
+    () =>
+      treasuryCommands
+        .filter(
+          (c) =>
+            c.commandType === 'WITHDRAW_FROM_MSHWARI' &&
+            (c.status === 'APPROVED' || c.status === 'AWAITING_APPROVAL')
+        )
+        .reduce((sum, c) => sum + (Number(c.amountKes) || 0), 0),
+    [treasuryCommands]
+  );
+
+  const fundingReadiness = useMemo(
+    () =>
+      computeDisbursementFundingReadiness({
+        totalSavingsNeededKes: groupReport.totalIndividualSavingsPoolKes,
+        verifiedMpesaHoldingKes: mpesaHolding.pendingDepositToMshwariKes,
+        confirmedMshwariKes: mshwariAcc?.hasConfirmedBalance ? mshwariAcc.confirmedBalanceKes : 0,
+        hasConfirmedMshwari: Boolean(mshwariAcc?.hasConfirmedBalance),
+        pendingApprovedWithdrawalKes,
+      }),
+    [
+      groupReport.totalIndividualSavingsPoolKes,
+      mpesaHolding.pendingDepositToMshwariKes,
+      mshwariAcc,
+      pendingApprovedWithdrawalKes,
+    ]
+  );
+
+  const handleSendPhoneConfirmationNotices = async () => {
+    setBusy('phone_notice');
+    try {
+      const count = await notifyMembersForDisbursementPhoneConfirmation({
+        actor: currentUser,
+        recipients: eligibleMembers.map((m) => ({
+          uid: m.uid,
+          displayName: m.displayName,
+          phone: m.phone,
+          eligibleSavingsKes: m.eligibleSavingsKes,
+        })),
+      });
+      setConfirmPhoneNoticeOpen(false);
+      showToast(
+        'success',
+        `Phone confirmation notice sent to ${count} member(s). They will see Verify or Update Phone buttons on their portal dashboard & AllyMember.`
+      );
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Could not send confirmation notices.');
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const activeQueueStats = useMemo(() => {
     const active = disbursementItems.filter(
@@ -385,6 +495,7 @@ export const DisbursementCentrePanel: React.FC<DisbursementCentrePanelProps> = (
         batchType: 'loan',
         totalAmountKes: loan.principalKes,
         recipientCount: 1,
+        recipientPhone: profilePhone,
         spacingSeconds: DISBURSEMENT_INTER_PAYMENT_DELAY_SECONDS,
       });
       setLastBatchLaunchUri(launchUri);
@@ -506,7 +617,100 @@ export const DisbursementCentrePanel: React.FC<DisbursementCentrePanelProps> = (
 
       {/* Savings Disbursement */}
       {subMode === 'savings' && (
-        <div className="rounded-2xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] p-4 shadow-xs sm:p-6">
+        <div className="space-y-4">
+          {/* Funding Readiness & Shortage / Over-Withdrawal Calculator */}
+          <div
+            className={`rounded-2xl border p-4 shadow-xs sm:p-5 text-xs ${
+              fundingReadiness.isOverWithdrawalRisk || fundingReadiness.shortfallKes > 0
+                ? 'border-rose-300 dark:border-rose-800/70 bg-rose-50/75 dark:bg-rose-950/30'
+                : fundingReadiness.isMpesaSufficient || fundingReadiness.isTotalLiquiditySufficient
+                ? 'border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/65 dark:bg-[#11261A]'
+                : 'border-amber-200 dark:border-amber-800/70 bg-amber-50/65 dark:bg-[#241B0D]'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-display text-sm font-bold text-[#14231B] dark:text-[#EAF2EC]">
+                Disbursement Funding Readiness (Individual Savings Only — Excludes Group Growth)
+              </div>
+              <button
+                type="button"
+                disabled={eligibleMembers.length === 0 || busy === 'phone_notice'}
+                onClick={() => setConfirmPhoneNoticeOpen((v) => !v)}
+                className="rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] px-3 py-1.5 text-[11px] font-semibold text-white disabled:opacity-50 cursor-pointer"
+              >
+                Send Phone Confirmation Notice to Members
+              </button>
+            </div>
+            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white/90 dark:bg-[#121F17] p-2.5">
+                <div className="text-[10px] font-semibold uppercase text-[#4B5E52] dark:text-[#9DB0A2]">
+                  Individual Savings Needed
+                </div>
+                <div className="mt-0.5 font-mono-num tabular-nums text-sm font-bold text-[#14231B] dark:text-[#EAF2EC]">
+                  {formatKes(fundingReadiness.totalSavingsNeededKes)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white/90 dark:bg-[#121F17] p-2.5">
+                <div className="text-[10px] font-semibold uppercase text-[#4B5E52] dark:text-[#9DB0A2]">
+                  Verified M-Pesa Holding
+                </div>
+                <div className="mt-0.5 font-mono-num tabular-nums text-sm font-bold text-[#0E6B38] dark:text-[#6EE7A0]">
+                  {formatKes(fundingReadiness.verifiedMpesaHoldingKes)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white/90 dark:bg-[#121F17] p-2.5">
+                <div className="text-[10px] font-semibold uppercase text-[#4B5E52] dark:text-[#9DB0A2]">
+                  Confirmed M-Shwari
+                </div>
+                <div className="mt-0.5 font-mono-num tabular-nums text-sm font-bold text-sky-800 dark:text-sky-300">
+                  {fundingReadiness.hasConfirmedMshwari
+                    ? formatKes(fundingReadiness.confirmedMshwariKes)
+                    : 'Not confirmed'}
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white/90 dark:bg-[#121F17] p-2.5">
+                <div className="text-[10px] font-semibold uppercase text-[#4B5E52] dark:text-[#9DB0A2]">
+                  Exact Withdrawal Needed
+                </div>
+                <div className="mt-0.5 font-mono-num tabular-nums text-sm font-bold text-[#A56D0A] dark:text-[#FBBF24]">
+                  {formatKes(fundingReadiness.recommendedMshwariWithdrawalKes)}
+                </div>
+              </div>
+            </div>
+            <p className="mt-2.5 text-[11px] font-medium text-[#14231B] dark:text-[#EAF2EC]">
+              {fundingReadiness.statusMessage}
+            </p>
+            {confirmPhoneNoticeOpen && (
+              <div className="mt-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-[#121F17] p-3 space-y-2">
+                <div className="font-semibold text-amber-900 dark:text-amber-200">
+                  Confirm Before Sending Payout Phone Notice
+                </div>
+                <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                  Verify each member&apos;s Profile &amp; Security number first. Sending this notice alerts all{' '}
+                  <strong>{eligibleMembers.length}</strong> eligible member(s) on their portal dashboard and AllyMember app to tap <strong>Verified</strong> or update their payout phone number.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={busy === 'phone_notice'}
+                    onClick={handleSendPhoneConfirmationNotices}
+                    className="rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] px-3 py-1.5 text-[11px] font-semibold text-white cursor-pointer disabled:opacity-50"
+                  >
+                    {busy === 'phone_notice' ? 'Sending...' : 'Confirm & Notify Members'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmPhoneNoticeOpen(false)}
+                    className="rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] px-3 py-1.5 text-[11px] font-semibold text-[#4B5E52] dark:text-[#9DB0A2] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] p-4 shadow-xs sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="flex items-center gap-2 font-display text-sm font-bold text-[#14231B] dark:text-[#EAF2EC]">
@@ -598,10 +802,25 @@ export const DisbursementCentrePanel: React.FC<DisbursementCentrePanelProps> = (
                       </td>
                       <td className="px-3 py-2">
                         {m.hasValidPhone ? (
-                          <span className="inline-flex items-center gap-1 rounded bg-[#F3F6F3] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#14231B] dark:text-[#EAF2EC]">
-                            <Lock className="h-3 w-3 text-[#4B5E52] dark:text-[#9DB0A2]" />
-                            {m.phone}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1 rounded bg-[#F3F6F3] dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                              <Lock className="h-3 w-3 text-[#4B5E52] dark:text-[#9DB0A2]" />
+                              {m.phone}
+                            </span>
+                            {m.phoneConfirmationStatus === 'verified' ? (
+                              <span className="rounded bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 px-1.5 py-0.5 text-[10px] font-bold text-[#0E6B38] dark:text-[#6EE7A0]">
+                                Verified
+                              </span>
+                            ) : m.phoneConfirmationStatus === 'updated' ? (
+                              <span className="rounded bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800/70 px-1.5 py-0.5 text-[10px] font-bold text-sky-800 dark:text-sky-300">
+                                Updated
+                              </span>
+                            ) : (
+                              <span className="rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 px-1.5 py-0.5 text-[10px] font-semibold text-[#A56D0A] dark:text-[#FBBF24]">
+                                Pending
+                              </span>
+                            )}
+                          </div>
                         ) : (
                           <span className="rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 px-2 py-0.5 text-[10px] font-semibold text-[#A56D0A] dark:text-[#FBBF24]">
                             Missing — update in Profile &amp; Security
@@ -702,6 +921,7 @@ export const DisbursementCentrePanel: React.FC<DisbursementCentrePanelProps> = (
             >
               Queue &amp; Trigger Background Disbursement
             </button>
+          </div>
           </div>
         </div>
       )}
@@ -860,6 +1080,7 @@ export const DisbursementCentrePanel: React.FC<DisbursementCentrePanelProps> = (
                             batchType: item.batchType,
                             totalAmountKes: item.amountKes,
                             recipientCount: 1,
+                            recipientPhone: item.recipientPhone,
                             spacingSeconds: DISBURSEMENT_INTER_PAYMENT_DELAY_SECONDS,
                           })}
                           onClick={() => markExternalAppLaunchWindow(600_000)}

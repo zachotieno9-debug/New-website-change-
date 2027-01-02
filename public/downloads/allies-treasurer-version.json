@@ -1,10 +1,10 @@
 {
   "appId": "allies_treasurer",
-  "versionCode": 6,
-  "versionName": "1.1.5",
-  "apkUrl": "https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.5/AlliesTreasurer.apk",
-  "downloadUrl": "https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.5/AlliesTreasurer.apk",
-  "releaseNotes": "Improved offline M-Pesa SMS queue, automatic sync on reconnect, background disbursement overlay, and exact KSh 200/100/50 reconciliation.",
+  "versionCode": 7,
+  "versionName": "1.1.6",
+  "apkUrl": "https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.6/AlliesTreasurer.apk",
+  "downloadUrl": "https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.6/AlliesTreasurer.apk",
+  "releaseNotes": "AlliesTreasurer v1.1.6 release with improved offline M-Pesa SMS queue, automatic sync on reconnect, and background disbursement overlay.",
   "mandatory": false,
   "audience": "treasurer_only"
 }

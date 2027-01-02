@@ -14,7 +14,7 @@ import {
   type DocumentReference,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import {
   filterCountedApprovedMembers,
   isExcludedDuplicateMemberAccount,
@@ -137,6 +137,8 @@ import {
   validateAuthoritativePaymentInitiation,
 } from './paymentProviders';
 import { resolveOfficialTreasurerPhone } from './savaDirectory';
+import { computeVerifiedMpesaHoldingForMshwariDeposit } from './treasuryEngine';
+import { syncVerifiedMpesaBalanceAfterPosting } from './treasuryService';
 
 function clamp(val: string, max: number): string {
   return val.trim().slice(0, max);
@@ -1925,14 +1927,37 @@ export async function postContributionWithLedger(params: {
     });
 
     if (params.memberUid !== 'GROUP') {
+      const weeklyTarget = Math.max(1, Number(params.config.weeklyContributionKes) || 200);
+      const weeksInThisPayment = Math.floor(params.totalAmountKes / weeklyTarget + 1e-9);
+      const carryInThisPayment = Math.round((params.totalAmountKes - weeksInThisPayment * weeklyTarget) * 100) / 100;
+      const isMultiOrPartial = weeksInThisPayment >= 2 || (weeksInThisPayment >= 1 && carryInThisPayment > 0);
+      const remainingForNext = carryInThisPayment > 0
+        ? Math.max(0, Math.round((weeklyTarget - carryInThisPayment) * 100) / 100)
+        : weeklyTarget;
+      const nextDueDateObj = new Date(`${receiptDateStr.slice(0, 10)}T00:00:00Z`);
+      if (!Number.isNaN(nextDueDateObj.getTime())) {
+        nextDueDateObj.setUTCDate(nextDueDateObj.getUTCDate() + Math.max(1, weeksInThisPayment) * 7);
+      }
+      const nextDueLabel = Number.isNaN(nextDueDateObj.getTime())
+        ? 'next scheduled week'
+        : nextDueDateObj.toISOString().slice(0, 10);
+
+      const congratsSuffix = isMultiOrPartial
+        ? carryInThisPayment > 0
+          ? ` Congratulations! This covers ${weeksInThisPayment} full week${weeksInThisPayment === 1 ? '' : 's'} plus ${formatKes(carryInThisPayment)} carried forward (${formatKes(remainingForNext)} remaining for your next week starting ${nextDueLabel}). Weekly reminders are paused until then.`
+          : ` Congratulations! You have prepaid ${weeksInThisPayment} full weeks ahead. Your next weekly contribution is due on ${nextDueLabel} — reminders are paused until then.`
+        : '';
+
       await createInAppNotification({
         targetUid: params.memberUid,
         targetRole: 'member',
         senderUid: params.actor.uid,
         senderName: clamp(params.actor.displayName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
         category: 'system',
-        title: `Contribution Receipt Issued (${receiptNumber})`,
-        message: `Your weekly contribution of ${formatKes(params.totalAmountKes)} (${params.weekDate}) has been posted (Savings ${formatKes(savingsAllocationKes)}, Growth ${formatKes(growthAllocationKes)}). Receipt: ${receiptNumber}.`,
+        title: isMultiOrPartial
+          ? `Congrats! ${weeksInThisPayment} Weeks Covered (${receiptNumber})`
+          : `Contribution Receipt Issued (${receiptNumber})`,
+        message: `Your weekly contribution of ${formatKes(params.totalAmountKes)} (${params.weekDate}) has been posted (Savings ${formatKes(savingsAllocationKes)}, Growth ${formatKes(growthAllocationKes)}). Receipt: ${receiptNumber}.${congratsSuffix}`,
         relatedEntityType: 'contribution',
         relatedEntityId: contribRef.id,
         deliveryLog: {
@@ -4875,7 +4900,7 @@ export async function fetchAuthoritativePaymentConfig(): Promise<PaymentConfigRe
 const configuredApkUrl = ((typeof import.meta !== 'undefined' && import.meta.env?.VITE_ALLY_MEMBER_APK_URL) || '').trim();
 export const ALLY_MEMBER_APK_URL =
   configuredApkUrl ||
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.5/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.6/AllyMember.apk';
 
 export function isAllyMemberApkConfigured(): boolean {
   return ALLY_MEMBER_APK_URL.startsWith('https://');
@@ -4905,7 +4930,9 @@ export function buildAllyMemberPayUri(params: {
         ? 'penalty_income'
         : params.category === 'loan_repayment'
           ? 'loan_repayment'
-          : 'individual_savings');
+          : params.category === 'growth'
+            ? 'group_growth'
+            : 'individual_savings');
 
   const qs = new URLSearchParams({
     requestId: params.requestId,
@@ -4954,6 +4981,35 @@ export function buildAllyMemberPayUri(params: {
 export function launchAllyMemberApp(uri: string): void {
   if (typeof window === 'undefined' || !uri) return;
   markExternalAppLaunchWindow(600_000);
+  const inIframe = (() => {
+    try {
+      return window.self !== window.top;
+    } catch {
+      return true;
+    }
+  })();
+
+  if (inIframe) {
+    try {
+      const topAnchor = document.createElement('a');
+      topAnchor.href = uri;
+      topAnchor.target = '_top';
+      topAnchor.rel = 'noopener';
+      document.body.appendChild(topAnchor);
+      topAnchor.click();
+      window.setTimeout(() => {
+        try {
+          topAnchor.remove();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }, 1500);
+      return;
+    } catch {
+      // Fall through to standard custom-scheme navigation
+    }
+  }
+
   try {
     // Top-level custom-scheme assignment inside a user gesture is the most reliable
     // way for Android Chrome and installed PWAs to invoke AllyMember without blocking
@@ -4963,6 +5019,7 @@ export function launchAllyMemberApp(uri: string): void {
     try {
       const anchor = document.createElement('a');
       anchor.href = uri;
+      anchor.target = '_top';
       anchor.rel = 'noopener';
       document.body.appendChild(anchor);
       anchor.click();
@@ -4976,6 +5033,44 @@ export function launchAllyMemberApp(uri: string): void {
     } catch {
       // Browser blocked custom scheme; direct clickable link remains rendered in the card/modal
     }
+  }
+}
+
+export function normalizeKenyanMpesaPhone(rawPhone?: string): string {
+  const digits = String(rawPhone || '').replace(/\D+/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('254') && digits.length === 12) return `0${digits.slice(3)}`;
+  if (digits.startsWith('0') && digits.length === 10) return digits;
+  if ((digits.startsWith('7') || digits.startsWith('1')) && digits.length === 9) return `0${digits}`;
+  return digits;
+}
+
+export function getAlliesTreasurerUssdSteps(params: {
+  commandType:
+    | 'DEPOSIT_TO_MSHWARI'
+    | 'CHECK_MSHWARI_BALANCE'
+    | 'WITHDRAW_FROM_MSHWARI'
+    | 'REFUND_MEMBER'
+    | 'DISBURSE_SAVINGS'
+    | 'DISBURSE_LOAN';
+  amountKes: number;
+  recipientPhone?: string;
+}): string[] {
+  const rounded = String(Math.max(0, Math.round(params.amountKes || 0)));
+  const phone = normalizeKenyanMpesaPhone(params.recipientPhone);
+  switch (params.commandType) {
+    case 'CHECK_MSHWARI_BALANCE':
+      return ['4', '2'];
+    case 'DEPOSIT_TO_MSHWARI':
+      return ['4', '2', '1', '1', rounded, '1'];
+    case 'WITHDRAW_FROM_MSHWARI':
+      return ['4', '2', '1', '2', rounded, '1'];
+    case 'DISBURSE_SAVINGS':
+    case 'DISBURSE_LOAN':
+    case 'REFUND_MEMBER':
+      return phone ? ['1', '1', phone, rounded] : ['1', '1'];
+    default:
+      return [];
   }
 }
 
@@ -4993,15 +5088,23 @@ export function buildAlliesTreasurerCommandUri(params: {
   recipientPhone?: string;
   recipientName?: string;
   authorizationId?: string;
+  preferredSim?: string;
   mode?: 'background' | 'foreground';
   createdAtIso?: string;
 }): string {
+  const ussdSteps = getAlliesTreasurerUssdSteps({
+    commandType: params.commandType,
+    amountKes: params.amountKes,
+    recipientPhone: params.recipientPhone,
+  });
   const qs = new URLSearchParams({
     commandId: params.commandId,
     commandType: params.commandType,
     amountKes: String(Math.max(0, Math.round(params.amountKes || 0))),
     currency: 'KES',
     ussd: '*334#',
+    ussdSteps: JSON.stringify(ussdSteps),
+    steps: ussdSteps.join(','),
     mode: params.mode || 'background',
     backgroundMode: params.mode === 'foreground' ? 'false' : 'true',
     autoDial: 'true',
@@ -5015,11 +5118,14 @@ export function buildAlliesTreasurerCommandUri(params: {
     authoritativeSource: 'firestore',
     createdAtIso: params.createdAtIso || new Date().toISOString(),
   });
+  if (params.preferredSim?.trim()) {
+    qs.set('preferredSim', params.preferredSim.trim().slice(0, 24));
+  }
   if (params.purpose?.trim()) {
     qs.set('purpose', params.purpose.trim().slice(0, 160));
   }
   if (params.recipientPhone?.trim()) {
-    qs.set('recipientPhone', params.recipientPhone.trim());
+    qs.set('recipientPhone', normalizeKenyanMpesaPhone(params.recipientPhone) || params.recipientPhone.trim());
   }
   if (params.recipientName?.trim()) {
     qs.set('recipientName', params.recipientName.trim().slice(0, 80));
@@ -5158,15 +5264,19 @@ export async function createPaymentRequest(params: {
       relatedEntityId: relId,
     });
     if (reusableRequest?.id) {
+      const reuseSimSlot: PaymentSimSlot =
+        params.selectedSimSlot === 1 || params.selectedSimSlot === 2 ? params.selectedSimSlot : 0;
       try {
         await updateDoc(doc(db, 'paymentRequests', reusableRequest.id), {
           ussdStatus: 'ussd_triggered',
           preparationNote: '',
+          selectedSimSlot: reuseSimSlot,
           updatedAt: serverTimestamp(),
         });
         await syncStandardPaymentDocNonFatal(reusableRequest.id, {
           status: 'pending_device',
           preparationNote: '',
+          selectedSimSlot: reuseSimSlot,
         });
       } catch {
         // Non-fatal if doc is unchanged or temporarily offline
@@ -5186,57 +5296,93 @@ export async function createPaymentRequest(params: {
   }
   inFlightPaymentRequestKeys.add(flightKey);
 
-  const customId = params.customRequestId?.trim();
-  const reqRef = customId ? doc(db, 'paymentRequests', customId) : doc(collection(db, 'paymentRequests'));
+  const rawCustomId = params.customRequestId?.trim() || '';
+  const customIdCollides =
+    Boolean(rawCustomId) &&
+    Boolean(params.existingRequests?.some((r) => r.id === rawCustomId));
+  const reqRef =
+    rawCustomId && !customIdCollides && /^[a-zA-Z0-9_-]{1,128}$/.test(rawCustomId)
+      ? doc(db, 'paymentRequests', rawCustomId)
+      : doc(collection(db, 'paymentRequests'));
   const categoryMeta = resolvePaymentCategoryMetadata(params.category);
   const safeMpesaName = clamp(params.actor.mpesaName || '', SCHEMA_LIMITS.DISPLAY_NAME_MAX);
   const nowIso = params.requestCreatedAtIso || new Date().toISOString();
   const expiresAtIso = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
-  const providerId = params.paymentProvider || 'assisted_ussd_ally_member';
+  const providerId: PaymentProviderId =
+    params.paymentProvider === 'safaricom_daraja_stk'
+      ? 'safaricom_daraja_stk'
+      : 'assisted_ussd_ally_member';
+  const safeSimSlot: PaymentSimSlot =
+    params.selectedSimSlot === 1 || params.selectedSimSlot === 2 ? params.selectedSimSlot : 0;
 
+  const buildRequestPayload = () => ({
+    memberUid: params.actor.uid,
+    memberName: safeName,
+    memberCode: clamp(params.actor.memberCode || 'MEMBER', SCHEMA_LIMITS.MEMBER_CODE_MAX),
+    category: params.category,
+    categoryId: categoryMeta.categoryId,
+    categoryName: categoryMeta.categoryName,
+    amountKes: roundedAmount,
+    currency: 'KES',
+    memberMpesaName: safeMpesaName,
+    targetAccount: categoryMeta.targetAccount,
+    expiresAtIso,
+    schemaVersion: '2.1',
+    paymentProvider: providerId,
+    ussdStatus: 'ussd_triggered',
+    preparationNote: '',
+    requestCreatedAtIso: clamp(nowIso, 40),
+    reconciliationStatus: 'pending',
+    notes: clamp(params.notes || '', SCHEMA_LIMITS.PAYMENT_NOTES_MAX),
+    relatedEntityType: relType,
+    relatedEntityId: relId,
+    treasurerName: clamp(validated.treasurerName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
+    treasurerPhone: clamp(validated.treasurerPhone, SCHEMA_LIMITS.PHONE_MAX),
+    source: 'website',
+    selectedSimSlot: safeSimSlot,
+    status: 'initiated',
+    mpesaCode: '',
+    rejectionReason: '',
+    submittedAt: null,
+    verifiedByUid: '',
+    verifiedByName: '',
+    verifiedAt: null,
+    postedEntityType: '',
+    postedEntityId: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  const isPermDeniedErr = (e: unknown): boolean => {
+    const code = (e as { code?: string })?.code || '';
+    const msg = e instanceof Error ? e.message : String(e || '');
+    return code === 'permission-denied' || /missing or insufficient permissions/i.test(msg);
+  };
+
+  let activeReqRef = reqRef;
   try {
-    await setDoc(reqRef, {
-      memberUid: params.actor.uid,
-      memberName: safeName,
-      memberCode: clamp(params.actor.memberCode || 'MEMBER', SCHEMA_LIMITS.MEMBER_CODE_MAX),
-      category: params.category,
-      categoryId: categoryMeta.categoryId,
-      categoryName: categoryMeta.categoryName,
-      amountKes: roundedAmount,
-      currency: 'KES',
-      memberMpesaName: safeMpesaName,
-      targetAccount: categoryMeta.targetAccount,
-      expiresAtIso,
-      schemaVersion: '2.1',
-      paymentProvider: providerId,
-      ussdStatus: 'ussd_triggered',
-      preparationNote: '',
-      requestCreatedAtIso: clamp(nowIso, 40),
-      reconciliationStatus: 'pending',
-      notes: clamp(params.notes || '', SCHEMA_LIMITS.PAYMENT_NOTES_MAX),
-      relatedEntityType: relType,
-      relatedEntityId: relId,
-      treasurerName: clamp(validated.treasurerName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
-      treasurerPhone: clamp(validated.treasurerPhone, SCHEMA_LIMITS.PHONE_MAX),
-      source: 'website',
-      selectedSimSlot: params.selectedSimSlot,
-      status: 'initiated',
-      mpesaCode: '',
-      rejectionReason: '',
-      submittedAt: null,
-      verifiedByUid: '',
-      verifiedByName: '',
-      verifiedAt: null,
-      postedEntityType: '',
-      postedEntityId: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    try {
+      await setDoc(activeReqRef, buildRequestPayload());
+    } catch (firstErr) {
+      if (!isPermDeniedErr(firstErr)) {
+        throw firstErr;
+      }
+      // Refresh Firebase Auth token (e.g. recently verified email or refreshed claims)
+      // and retry with a brand-new auto ID so any collision on rawCustomId (which triggers
+      // Firestore `allow update` -> permission-denied) cannot block payment creation.
+      try {
+        await auth.currentUser?.getIdToken(true);
+      } catch {
+        // Ignore token refresh errors; fallback write will still verify auth state
+      }
+      activeReqRef = doc(collection(db, 'paymentRequests'));
+      await setDoc(activeReqRef, buildRequestPayload());
+    }
 
     if (validated.standardCategory) {
       try {
-        await setDoc(doc(db, 'payment_requests', reqRef.id), {
-          requestId: reqRef.id,
+        await setDoc(doc(db, 'payment_requests', activeReqRef.id), {
+          requestId: activeReqRef.id,
           source: 'website',
           memberId: params.actor.uid,
           memberName: safeName,
@@ -5246,8 +5392,8 @@ export async function createPaymentRequest(params: {
           status: 'pending_device',
           treasurerName: clamp(validated.treasurerName, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
           providerId,
-          selectedSimSlot: params.selectedSimSlot,
-          legacyRequestId: reqRef.id,
+          selectedSimSlot: safeSimSlot,
+          legacyRequestId: activeReqRef.id,
           notes: clamp(params.notes || '', SCHEMA_LIMITS.PAYMENT_NOTES_MAX),
           preparationNote: '',
           statusReason: '',
@@ -5263,13 +5409,62 @@ export async function createPaymentRequest(params: {
           updatedAt: serverTimestamp(),
         });
       } catch (stdErr) {
-        console.warn(`Non-fatal payment_requests/${reqRef.id} create mirror skipped:`, stdErr);
+        console.warn(`Non-fatal payment_requests/${activeReqRef.id} create mirror skipped:`, stdErr);
       }
     }
 
-    return { requestId: reqRef.id, reusedExisting: false };
+    return { requestId: activeReqRef.id, reusedExisting: false };
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `paymentRequests/${reqRef.id}`);
+    if (isPermDeniedErr(err)) {
+      let diagnosticDetail = '';
+      try {
+        const fbUser = auth.currentUser;
+        if (!fbUser) {
+          diagnosticDetail = 'No active Firebase Auth session was found. Sign out and sign back in.';
+        } else if (fbUser.uid !== params.actor.uid) {
+          diagnosticDetail = `Active Auth UID (${fbUser.uid}) does not match member profile (${params.actor.uid}). Sign out and sign back in.`;
+        } else if (!fbUser.emailVerified) {
+          diagnosticDetail = `Your sign-in email (${fbUser.email || params.actor.displayName}) is not marked verified yet.`;
+        } else {
+          const tokenRes = await fbUser.getIdTokenResult(true);
+          if (tokenRes.claims?.email_verified !== true) {
+            diagnosticDetail = `Your refreshed Firebase ID token claim email_verified is not true yet (${String(tokenRes.claims?.email_verified)}). Verify your email and sign in again.`;
+          } else {
+            const userSnap = await getDoc(doc(db, 'users', params.actor.uid));
+            if (!userSnap.exists()) {
+              diagnosticDetail = `Member profile users/${params.actor.uid} was not found.`;
+            } else {
+              const uData = userSnap.data() as { status?: string; role?: string };
+              const allowedRoles = [
+                'member',
+                'secretary',
+                'treasurer',
+                'assistant_treasurer',
+                'chairperson',
+                'admin',
+              ];
+              if (uData.status !== 'approved') {
+                diagnosticDetail = `Account status is "${uData.status || 'unknown'}" (must be "approved").`;
+              } else if (!uData.role || !allowedRoles.includes(uData.role)) {
+                diagnosticDetail = `Account role is "${uData.role || 'unknown'}" (must be an approved group role).`;
+              } else {
+                diagnosticDetail = `Auth token (email_verified=true) and users/${params.actor.uid} (role=${uData.role}, status=${uData.status}) passed, so the live firestore.rules deployed on project success-allies-2026-za are out of date for this payload and must be redeployed.`;
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore secondary diagnostic lookup failure
+      }
+      console.error(`Permission denied creating paymentRequests/${activeReqRef.id}:`, err);
+      throw new Error(
+        `Could not save payment request (${activeReqRef.id}): permission denied by Firestore rules. ${
+          diagnosticDetail ||
+          `Confirm your account (${params.actor.uid}) is approved with a verified email and that latest firestore.rules are deployed.`
+        }`
+      );
+    }
+    handleFirestoreError(err, OperationType.WRITE, `paymentRequests/${activeReqRef.id}`);
   } finally {
     inFlightPaymentRequestKeys.delete(flightKey);
   }
@@ -5817,6 +6012,24 @@ export async function verifyAndPostPaymentRequest(params: {
     });
     postedEntityType = 'repayment';
     postedEntityId = res.receiptNumber;
+  } else if (req.category === 'growth') {
+    const txId = await postStandaloneTransaction({
+      memberUid: req.memberUid,
+      memberName: req.memberName,
+      memberCode: req.memberCode,
+      transactionDate: payDate,
+      type: 'contribution_growth',
+      direction: 'credit',
+      fundCategory: 'group_growth',
+      amountKes: req.amountKes,
+      referenceNumber: cleanCode,
+      description: extraNote || `Verified Growth Fund payment (${cleanCode})`,
+      issueReceipt: true,
+      actor: params.actor,
+      directory: params.directory,
+    });
+    postedEntityType = 'transaction';
+    postedEntityId = txId;
   } else if (req.category === 'fine') {
     const txId = await postStandaloneTransaction({
       memberUid: req.memberUid,
@@ -6016,6 +6229,21 @@ export async function verifyAndPostPaymentRequest(params: {
       sourceApp: req.source === 'ally_member' ? 'ally_member' : 'website',
     },
   });
+
+  if (!existingSameMemberPost) {
+    const priorHolding = computeVerifiedMpesaHoldingForMshwariDeposit({
+      contributions: params.existingContributions,
+      transactions: params.existingTransactions,
+      treasuryCommands: [],
+    });
+    await syncVerifiedMpesaBalanceAfterPosting({
+      actor: params.actor,
+      deltaKes: req.amountKes,
+      source: `Verified ${req.category.replace(/_/g, ' ')}`,
+      mpesaCode: cleanCode,
+      baselinePendingMpesaKes: priorHolding.pendingDepositToMshwariKes,
+    });
+  }
 
   await notifyTreasurersMshwariTransferNeeded({
     amountKes: req.amountKes,
@@ -6528,6 +6756,21 @@ export async function verifyAndPostTreasurerSubmissionDirect(params: {
     });
   }
 
+  if (!existingSameMemberPost) {
+    const priorHolding = computeVerifiedMpesaHoldingForMshwariDeposit({
+      contributions: params.existingContributions,
+      transactions: params.existingTransactions,
+      treasuryCommands: [],
+    });
+    await syncVerifiedMpesaBalanceAfterPosting({
+      actor: params.actor,
+      deltaKes: sub.amountKes,
+      source: 'Allies Treasurer Verified Inflow',
+      mpesaCode: cleanCode,
+      baselinePendingMpesaKes: priorHolding.pendingDepositToMshwariKes,
+    });
+  }
+
   await notifyTreasurersMshwariTransferNeeded({
     amountKes: sub.amountKes,
     mpesaCode: cleanCode,
@@ -6659,6 +6902,41 @@ export async function verifyAndPostStandardPaymentRequest(params: {
         liveStd.category === 'Late Penalty Fee'
           ? `Verified Late Penalty Fee payment (${cleanCode})`
           : `Verified Inattendance Penalty Fee payment (${cleanCode})`,
+      issueReceipt: true,
+      actor: params.actor,
+      directory: params.directory,
+    });
+    postedEntityType = 'transaction';
+  } else if (liveStd.category === 'Group Growth Fund') {
+    postedEntityId = await postStandaloneTransaction({
+      memberUid: liveStd.memberId,
+      memberName: liveStd.memberName,
+      transactionDate: payDate,
+      type: 'contribution_growth',
+      direction: 'credit',
+      fundCategory: 'group_growth',
+      amountKes: roundedAmount,
+      referenceNumber: cleanCode,
+      description: extraNote || `Group Growth Fund contribution (${cleanCode})`,
+      issueReceipt: true,
+      actor: params.actor,
+      directory: params.directory,
+    });
+    postedEntityType = 'transaction';
+  } else if (liveStd.category === 'Other Approved Group Payment') {
+    const routeToGrowth = /\[Target:\s*Group Growth Fund\]|group\s+growth/i.test(extraNote);
+    postedEntityId = await postStandaloneTransaction({
+      memberUid: liveStd.memberId,
+      memberName: liveStd.memberName,
+      transactionDate: payDate,
+      type: routeToGrowth ? 'contribution_growth' : 'contribution_savings',
+      direction: 'credit',
+      fundCategory: routeToGrowth ? 'group_growth' : 'individual_savings',
+      amountKes: roundedAmount,
+      referenceNumber: cleanCode,
+      description:
+        extraNote ||
+        `Allocated to ${routeToGrowth ? 'Group Growth Fund' : 'Individual Savings'} (${cleanCode})`,
       issueReceipt: true,
       actor: params.actor,
       directory: params.directory,
@@ -6818,6 +7096,21 @@ export async function verifyAndPostStandardPaymentRequest(params: {
       sourceApp: liveStd.source === 'allymember_ussd' ? 'ally_member' : 'website',
     },
   });
+
+  if (!existingSameMemberPost) {
+    const priorHolding = computeVerifiedMpesaHoldingForMshwariDeposit({
+      contributions: params.existingContributions,
+      transactions: params.existingTransactions,
+      treasuryCommands: [],
+    });
+    await syncVerifiedMpesaBalanceAfterPosting({
+      actor: params.actor,
+      deltaKes: roundedAmount,
+      source: `Verified ${liveStd.category}`,
+      mpesaCode: cleanCode,
+      baselinePendingMpesaKes: priorHolding.pendingDepositToMshwariKes,
+    });
+  }
 
   await notifyTreasurersMshwariTransferNeeded({
     amountKes: roundedAmount,

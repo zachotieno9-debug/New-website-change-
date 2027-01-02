@@ -14,6 +14,7 @@ import type {
   DisbursementItemRecord,
   LedgerTransaction,
   LoanRecord,
+  PayoutPhoneConfirmationRecord,
   RepaymentRecord,
   ReversalOriginalEntityType,
   ReversalRequestRecord,
@@ -28,11 +29,15 @@ import {
   validateReversalReason,
   type MemberDisbursementLifecycleStage,
 } from '../lib/treasuryEngine';
-import { createReversalRequest } from '../lib/treasuryService';
+import {
+  createReversalRequest,
+  saveMemberPayoutPhoneConfirmation,
+} from '../lib/treasuryService';
 
 interface MemberFinancialStatusPanelProps {
   currentUser: UserAccount;
   memberPhone?: string;
+  payoutPhoneConfirmation?: PayoutPhoneConfirmationRecord | null;
   contributions: ContributionRecord[];
   transactions: LedgerTransaction[];
   loans: LoanRecord[];
@@ -104,6 +109,7 @@ interface SelectableTxOption {
 export const MemberFinancialStatusPanel: React.FC<MemberFinancialStatusPanelProps> = ({
   currentUser,
   memberPhone = '',
+  payoutPhoneConfirmation = null,
   contributions,
   transactions,
   loans,
@@ -118,6 +124,10 @@ export const MemberFinancialStatusPanel: React.FC<MemberFinancialStatusPanelProp
   const [reason, setReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
+  const [phoneEditOpen, setPhoneEditOpen] = useState(false);
+  const [updatedPhoneDraft, setUpdatedPhoneDraft] = useState('');
+  const [phoneBusy, setPhoneBusy] = useState(false);
+  const [phoneFeedback, setPhoneFeedback] = useState('');
   const [formSuccess, setFormSuccess] = useState('');
 
   const status = useMemo(
@@ -449,6 +459,124 @@ export const MemberFinancialStatusPanel: React.FC<MemberFinancialStatusPanelProp
         <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/35 p-3 text-xs text-[#0E6B38] dark:text-[#6EE7A0]">
           <CheckCircle2 className="h-4 w-4 shrink-0" />
           <span>{formSuccess}</span>
+        </div>
+      )}
+
+      {/* Annual Disbursement Payout Phone Confirmation */}
+      {(memberPhone || payoutPhoneConfirmation) && (
+        <div className="mt-4 rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] p-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-bold text-[#14231B] dark:text-[#EAF2EC]">
+                Annual Disbursement Payout Phone (Oct 26)
+              </div>
+              <div className="mt-0.5 text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                Number on file:{' '}
+                <strong className="font-mono text-[#14231B] dark:text-[#EAF2EC]">
+                  {payoutPhoneConfirmation?.confirmedPhone || memberPhone || 'Not set'}
+                </strong>
+              </div>
+            </div>
+            <span
+              className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                payoutPhoneConfirmation?.status === 'verified'
+                  ? 'border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/40 text-[#0E6B38] dark:text-[#6EE7A0]'
+                  : payoutPhoneConfirmation?.status === 'updated'
+                  ? 'border-sky-200 dark:border-sky-800/70 bg-sky-50 dark:bg-sky-950/40 text-sky-800 dark:text-sky-300'
+                  : 'border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-[#A56D0A] dark:text-[#FBBF24]'
+              }`}
+            >
+              {payoutPhoneConfirmation?.status === 'verified'
+                ? 'Verified'
+                : payoutPhoneConfirmation?.status === 'updated'
+                ? 'Updated & Verified'
+                : 'Awaiting Confirmation'}
+            </span>
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={phoneBusy || !(payoutPhoneConfirmation?.confirmedPhone || memberPhone)}
+              onClick={async () => {
+                const activePhone = payoutPhoneConfirmation?.confirmedPhone || memberPhone;
+                setPhoneBusy(true);
+                setPhoneFeedback('');
+                try {
+                  await saveMemberPayoutPhoneConfirmation({
+                    member: currentUser,
+                    status: 'verified',
+                    confirmedPhone: activePhone,
+                    previousPhone: memberPhone,
+                    note: 'Member confirmed payout phone number is right.',
+                  });
+                  setPhoneFeedback(`Verified: ${activePhone} is confirmed for annual disbursement.`);
+                  setPhoneEditOpen(false);
+                } catch (err) {
+                  setPhoneFeedback(err instanceof Error ? err.message : 'Unable to save confirmation.');
+                } finally {
+                  setPhoneBusy(false);
+                }
+              }}
+              className="rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] px-3 py-1.5 text-[11px] font-semibold text-white cursor-pointer disabled:opacity-50"
+            >
+              Approve — Phone Is Right (Verified)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setUpdatedPhoneDraft(payoutPhoneConfirmation?.confirmedPhone || memberPhone || '');
+                setPhoneEditOpen((v) => !v);
+              }}
+              className="rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-[#121F17] px-3 py-1.5 text-[11px] font-semibold text-[#A56D0A] dark:text-[#FBBF24] hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
+            >
+              Reject &amp; Update Phone Number
+            </button>
+          </div>
+
+          {phoneEditOpen && (
+            <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
+              <input
+                type="tel"
+                value={updatedPhoneDraft}
+                onChange={(e) => setUpdatedPhoneDraft(e.target.value)}
+                placeholder="New M-Pesa phone (e.g. 0712345678)"
+                className="flex-1 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] px-2.5 py-1.5 font-mono text-xs text-[#14231B] dark:text-[#EAF2EC]"
+              />
+              <button
+                type="button"
+                disabled={phoneBusy}
+                onClick={async () => {
+                  setPhoneBusy(true);
+                  setPhoneFeedback('');
+                  try {
+                    await saveMemberPayoutPhoneConfirmation({
+                      member: currentUser,
+                      status: 'updated',
+                      confirmedPhone: updatedPhoneDraft,
+                      previousPhone: memberPhone,
+                      note: 'Member updated disbursement payout phone number.',
+                    });
+                    setPhoneFeedback(`Updated & verified payout phone to ${updatedPhoneDraft}.`);
+                    setPhoneEditOpen(false);
+                  } catch (err) {
+                    setPhoneFeedback(err instanceof Error ? err.message : 'Unable to update phone.');
+                  } finally {
+                    setPhoneBusy(false);
+                  }
+                }}
+                className="rounded-lg bg-sky-700 hover:bg-sky-800 px-3 py-1.5 text-[11px] font-semibold text-white cursor-pointer disabled:opacity-50"
+              >
+                Save New Payout Phone
+              </button>
+            </div>
+          )}
+
+          {phoneFeedback && (
+            <div className="mt-2 text-[11px] font-medium text-[#0E6B38] dark:text-[#6EE7A0]">
+              {phoneFeedback}
+            </div>
+          )}
         </div>
       )}
 

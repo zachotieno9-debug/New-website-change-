@@ -23,6 +23,7 @@ import {
   buildReconciliationSnapshotPayload,
   canExecuteTreasuryCommand,
   categorizeTreasuryLedgers,
+  computeDisbursementFundingReadiness,
   computeFinancialReconciliation,
   computeMemberFinancialStatus,
   computeVerifiedMpesaHoldingForMshwariDeposit,
@@ -40,7 +41,9 @@ import {
   validateReversalReason,
 } from './treasuryEngine.ts';
 import {
+  EXCLUDED_ADMIN_DUPLICATE_REASON,
   filterCountedApprovedMembers,
+  getExcludedMemberReason,
   isCountedApprovedMember,
   isExcludedDuplicateMemberAccount,
 } from './memberVisibility.ts';
@@ -123,14 +126,19 @@ import {
   evaluateConnectMeetingActivationGate,
   evaluateConnectMeetingJoinWindow,
   evaluateRecordingConsentGate,
+  buildCanonicalConnectJoinUrl,
+  extractConnectJoinUrlFromText,
+  extractConnectMeetingIdFromHash,
   extractConnectMeetingIdFromSearch,
   extractConnectMeetingIdFromText,
+  extractFirstHttpUrlFromText,
   extractMeetingIdFromPathname,
   formatBytesHuman,
   formatDurationClock,
   formatIsoToEatDateTime,
   formatIsoToEatTime,
   formatTranscriptSegmentLine,
+  generateSecureConnectMeetingId,
   isConnectMeetingKeepAliveActive,
   isConnectParticipantFresh,
   parseEatScheduledStartMs,
@@ -157,6 +165,7 @@ import {
   computeLoanLivePosition,
   computeMemberContributionCompliance,
   computeMemberFinancialSummary,
+  computeWeeklyContributionCoverage,
   computeWeeklyContributionStatus,
   evaluateLoanEligibility,
   generateReceiptNumber,
@@ -173,6 +182,7 @@ import {
   clearExternalAppLaunchWindow,
   endBackgroundPickerActivity,
   buildAlliesTreasurerCommandUri,
+  getAlliesTreasurerUssdSteps,
   isAllyMemberApkConfigured,
   isWithinExternalAppLaunchWindow,
   markExternalAppLaunchWindow,
@@ -187,6 +197,8 @@ import {
   darajaStkPaymentProvider,
   detectUntrustedBrowserPaymentQueryOverrides,
   getActivePaymentProvider,
+  mapLegacyCategoryToStandardCategory,
+  mapStandardCategoryToLegacyCategory,
   PAYMENT_AWAITING_PIN_MESSAGE,
   PAYMENT_AWAITING_SMS_MESSAGE,
   PAYMENT_PREPARATION_TIMEOUT_MS,
@@ -9224,11 +9236,11 @@ test('excludes zachotieno9 member duplicate alias from counts, payments, attenda
   assert.ok(connectRoutesSrc.includes('.filter((m) => !isExcludedDuplicateMemberAccount(m))'));
 });
 
-test('Companion APKs & Payment Launch: AllyMember v1.3.5 + AlliesTreasurer v1.1.5 manifests and *334# overlay permissions', () => {
+test('Companion APKs & Payment Launch: AllyMember v1.3.6 + AlliesTreasurer v1.1.6 manifests and *334# overlay permissions', () => {
   const allyApkUrl =
-    'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.5/AllyMember.apk';
+    'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.6/AllyMember.apk';
   const treasurerApkUrl =
-    'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.5/AlliesTreasurer.apk';
+    'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.6/AlliesTreasurer.apk';
 
   assert.equal(COMPANION_APPS.ally_member.defaultApkUrl, allyApkUrl);
   assert.equal(COMPANION_APPS.allies_treasurer.defaultApkUrl, treasurerApkUrl);
@@ -9236,14 +9248,14 @@ test('Companion APKs & Payment Launch: AllyMember v1.3.5 + AlliesTreasurer v1.1.
   const allyManifest = JSON.parse(
     readFileSync(resolve(process.cwd(), 'public/downloads/ally-member-version.json'), 'utf-8')
   );
-  assert.equal(allyManifest.versionName, '1.3.5');
+  assert.equal(allyManifest.versionName, '1.3.6');
   assert.equal(allyManifest.apkUrl, allyApkUrl);
   assert.equal(allyManifest.downloadUrl, allyApkUrl);
 
   const treasurerManifest = JSON.parse(
     readFileSync(resolve(process.cwd(), 'public/downloads/allies-treasurer-version.json'), 'utf-8')
   );
-  assert.equal(treasurerManifest.versionName, '1.1.5');
+  assert.equal(treasurerManifest.versionName, '1.1.6');
   assert.equal(treasurerManifest.apkUrl, treasurerApkUrl);
   assert.equal(treasurerManifest.downloadUrl, treasurerApkUrl);
 
@@ -9379,6 +9391,804 @@ test('SAVA inattendance payment guide, Allies Treasurer *334# command triggers, 
   assert.ok(memberSrc.includes('Download AllyMember APK'));
   const treasDashSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasurerWorkspace.tsx'), 'utf-8');
   assert.ok(treasDashSrc.includes('<CompanionAppsHubCard'));
+});
+
+test('SAVA icon outside assets/aistudio, mic lifecycle hardening, and payment permission diagnostics', () => {
+  assert.equal(SAVA_AVATAR_URL, '/sava-avatar.jpg');
+  assert.ok(!SAVA_AVATAR_URL.includes('assets/aistudio'));
+  assert.ok(existsSync(resolve(process.cwd(), 'public', 'sava-avatar.jpg')));
+
+  const savaSrc = readFileSync(resolve(process.cwd(), 'src/components/SavaChatbot.tsx'), 'utf-8');
+  assert.ok(savaSrc.includes('isSecureContext'));
+  assert.ok(savaSrc.includes('getUserMedia({ audio: true })'));
+  assert.ok(savaSrc.includes('service-not-allowed'));
+
+  const psSrc = readFileSync(resolve(process.cwd(), 'src/lib/portalService.ts'), 'utf-8');
+  assert.ok(psSrc.includes('customRequestId'));
+  assert.ok(psSrc.includes('permission-denied'));
+});
+
+test('Chairperson and Secretary inline Approve/Reject withdrawal buttons and notification routing', () => {
+  const portalSrc = readFileSync(resolve(process.cwd(), 'src/components/AuthenticatedPortal.tsx'), 'utf-8');
+  assert.ok(portalSrc.includes("notif.relatedEntityType === 'treasury_command'"));
+  assert.ok(portalSrc.includes('handleNotifWithdrawalDecision'));
+  assert.ok(portalSrc.includes('Approve'));
+  assert.ok(portalSrc.includes('Reject'));
+
+  const chairSrc = readFileSync(resolve(process.cwd(), 'src/components/ChairpersonWorkspace.tsx'), 'utf-8');
+  assert.ok(chairSrc.includes('Approve / Reject Now'));
+  const secSrc = readFileSync(resolve(process.cwd(), 'src/components/SecretaryWorkspace.tsx'), 'utf-8');
+  assert.ok(secSrc.includes('Approve / Reject Now'));
+
+  const tapSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasuryApprovalsPanel.tsx'), 'utf-8');
+  assert.ok(tapSrc.includes('Approve'));
+  assert.ok(tapSrc.includes('Reject'));
+});
+
+test('Exact *334# USSD steps, disbursement funding shortage calculator, and payout phone confirmations', () => {
+  assert.deepEqual(
+    getAlliesTreasurerUssdSteps({ commandType: 'CHECK_MSHWARI_BALANCE', amountKes: 0 }),
+    ['4', '2']
+  );
+  assert.deepEqual(
+    getAlliesTreasurerUssdSteps({ commandType: 'DEPOSIT_TO_MSHWARI', amountKes: 1400 }),
+    ['4', '2', '1', '1', '1400', '1']
+  );
+  assert.deepEqual(
+    getAlliesTreasurerUssdSteps({ commandType: 'WITHDRAW_FROM_MSHWARI', amountKes: 600 }),
+    ['4', '2', '1', '2', '600', '1']
+  );
+  assert.deepEqual(
+    getAlliesTreasurerUssdSteps({
+      commandType: 'DISBURSE_SAVINGS',
+      amountKes: 2500,
+      recipientPhone: '+254712345678',
+    }),
+    ['1', '1', '0712345678', '2500']
+  );
+
+  const wdUri = new URL(
+    buildAlliesTreasurerCommandUri({
+      commandId: 'CMD-WD-1',
+      commandType: 'WITHDRAW_FROM_MSHWARI',
+      amountKes: 600,
+      purpose: 'Approved disbursement top-up',
+    })
+  );
+  assert.equal(wdUri.searchParams.get('steps'), '4,2,1,2,600,1');
+  assert.deepEqual(JSON.parse(wdUri.searchParams.get('ussdSteps') || '[]'), ['4', '2', '1', '2', '600', '1']);
+  assert.equal(wdUri.searchParams.get('overlay'), 'translucent');
+  assert.equal(wdUri.searchParams.get('keepWebsiteOpen'), 'true');
+  assert.equal(wdUri.searchParams.get('pinEntry'), 'manual_treasurer_only');
+
+  const readiness = computeDisbursementFundingReadiness({
+    totalSavingsNeededKes: 5000,
+    verifiedMpesaHoldingKes: 1500,
+    confirmedMshwariKes: 4000,
+    hasConfirmedMshwari: true,
+    pendingApprovedWithdrawalKes: 3800,
+  });
+  assert.equal(readiness.recommendedMshwariWithdrawalKes, 3500);
+  assert.equal(readiness.shortfallKes, 0);
+  assert.equal(readiness.isOverWithdrawalRisk, true);
+  assert.equal(readiness.overWithdrawalKes, 300);
+
+  const shortage = computeDisbursementFundingReadiness({
+    totalSavingsNeededKes: 5000,
+    verifiedMpesaHoldingKes: 1000,
+    confirmedMshwariKes: 2000,
+    hasConfirmedMshwari: true,
+  });
+  assert.equal(shortage.shortfallKes, 2000);
+  assert.equal(shortage.isTotalLiquiditySufficient, false);
+
+  const tmSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasuryManagementPanel.tsx'), 'utf-8');
+  assert.ok(tmSrc.includes('Trigger *334# Withdrawal (Approved)'));
+  assert.ok(tmSrc.includes('Manual Override (Emergency Fallback Only)'));
+
+  const rulesSrc = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf-8');
+  assert.ok(rulesSrc.includes('match /payoutPhoneConfirmations/{memberUid}'));
+  assert.ok(rulesSrc.includes("'lastOnlineSyncedAtIso'"));
+  assert.ok(rulesSrc.includes("'fullWeeksCovered'"));
+});
+
+test('Multi-week and odd-amount weekly coverage math excludes standalone group_growth allocations', () => {
+  const cfg = {
+    weeklyContributionKes: 200,
+    growthPercentage: 25,
+    savingsPercentage: 75,
+    loanEligibilityMonths: 12,
+    absencePenaltyKes: 100,
+    latePenaltyKes: 50,
+    meetingDay: 'Monday',
+    meetingTime: '9:10 PM EAT',
+    mshwariNote: '',
+    loanInterestConfigured: true,
+    loanInterestRatePercent: 3,
+    loanInterestPolicyNote: '',
+    groupStartDate: '2027-01-04',
+    updatedByUid: 'admin1',
+    updatedByName: 'Admin',
+  };
+
+  // KSh 1,000 => 5 full weeks covered, reminders suppressed for Weeks 1..5
+  const cov1000 = computeWeeklyContributionCoverage({
+    memberUid: 'm_prepaid',
+    groupConfig: cfg,
+    asOfDateIso: '2027-01-18', // Week 3
+    contributions: [
+      {
+        id: 'c1',
+        memberUid: 'm_prepaid',
+        memberName: 'Member A',
+        weekDate: '2027-01-04',
+        totalAmountKes: 1000,
+        growthAllocationKes: 250,
+        savingsAllocationKes: 750,
+        storageAccountLabel: 'M-Shwari',
+        referenceCode: 'REF1000',
+        receiptNumber: 'RCP1000',
+        status: 'posted',
+        reversalOfId: '',
+        recordedByUid: 't1',
+        recordedByName: 'Treasurer',
+        notes: '',
+      },
+    ],
+    transactions: [
+      // Pure Group Growth top-up MUST NOT count as extra weekly coverage!
+      {
+        id: 'tx_g',
+        memberUid: 'm_prepaid',
+        memberName: 'Member A',
+        transactionDate: '2027-01-04',
+        type: 'contribution_growth',
+        direction: 'credit',
+        fundCategory: 'group_growth',
+        amountKes: 400,
+        referenceNumber: 'REF_GROWTH_ONLY',
+        receiptNumber: 'RCP_GROWTH_ONLY',
+        description: 'Allocated to Group Growth Fund',
+        manualEntryNotice: '',
+        status: 'posted',
+        reversalOfId: '',
+        actorUid: 't1',
+        actorName: 'Treasurer',
+      },
+    ],
+  });
+  assert.equal(cov1000.fullWeeksCovered, 5);
+  assert.equal(cov1000.partialCarryKes, 0);
+  assert.equal(cov1000.remainingForNextWeekKes, 200);
+  assert.equal(cov1000.isPaidForCurrentWeek, true);
+  assert.equal(cov1000.shouldSuppressReminder, true);
+  assert.equal(cov1000.nextDueWeekDate, '2027-02-08');
+
+  // KSh 700 => 3 full weeks paid + KSh 100 carried into Week 4 (KSh 100 remaining)
+  const cov700 = computeWeeklyContributionCoverage({
+    memberUid: 'm_odd',
+    groupConfig: cfg,
+    asOfDateIso: '2027-01-25', // Week 4
+    contributions: [
+      {
+        id: 'c2',
+        memberUid: 'm_odd',
+        memberName: 'Member B',
+        weekDate: '2027-01-04',
+        totalAmountKes: 700,
+        growthAllocationKes: 175,
+        savingsAllocationKes: 525,
+        storageAccountLabel: 'M-Shwari',
+        referenceCode: 'REF700',
+        receiptNumber: 'RCP700',
+        status: 'posted',
+        reversalOfId: '',
+        recordedByUid: 't1',
+        recordedByName: 'Treasurer',
+        notes: '',
+      },
+    ],
+    transactions: [],
+  });
+  assert.equal(cov700.fullWeeksCovered, 3);
+  assert.equal(cov700.partialCarryKes, 100);
+  assert.equal(cov700.remainingForNextWeekKes, 100);
+  assert.equal(cov700.isPaidForCurrentWeek, false);
+  assert.equal(cov700.currentWeekRemainingKes, 100);
+  assert.equal(cov700.nextDueWeekNumber, 4);
+});
+
+test('Dedicated growth payment category routes 100% to Group Growth Fund across SAVA, AllyMember URI, matching, rules, and dashboards', () => {
+  const meta = resolvePaymentCategoryMetadata('growth');
+  assert.equal(meta.categoryId, 'GROUP_GROWTH_FUND');
+  assert.match(meta.categoryName, /Group Growth/i);
+  assert.match(meta.targetAccount, /Group Growth/i);
+
+  const uri = buildAllyMemberPayUri({
+    requestId: 'req_growth_test',
+    category: 'growth',
+    amountKes: 500,
+    simSlot: 1,
+    treasurerPhone: '0700111222',
+    treasurerName: 'Treasurer',
+    memberUid: 'member_1',
+    memberName: 'Member One',
+  });
+  assert.match(uri, /category=growth/);
+  assert.match(uri, /categoryId=GROUP_GROWTH_FUND/);
+  assert.match(uri, /targetFund=group_growth/);
+
+  const cfg: GroupConfig = {
+    weeklyContributionKes: 200,
+    growthPercentage: 25,
+    savingsPercentage: 75,
+    latePenaltyKes: 50,
+    absencePenaltyKes: 100,
+    loanEligibilityMonths: 12,
+    loanActivationDateIso: '2027-10-26',
+    meetingDay: 'Monday',
+    meetingTime: '9:10 PM EAT',
+    mshwariNote: '',
+    loanInterestConfigured: true,
+    loanInterestRatePercent: 3,
+    loanInterestPolicyNote: '',
+    groupStartDate: '2027-01-04',
+    updatedByUid: 'admin1',
+    updatedByName: 'Admin',
+  };
+
+  // Direct SAVA growth payment command with amount
+  const directGrowth = evaluateSavaPaymentEntry({
+    query: 'pay 350 for group growth',
+    groupConfig: cfg,
+    netFinesOwedKes: 0,
+    outstandingLoanKes: 0,
+  });
+  assert.equal(directGrowth.kind, 'ready');
+  if (directGrowth.kind === 'ready') {
+    assert.equal(directGrowth.category, 'growth');
+    assert.equal(directGrowth.amountKes, 350);
+  }
+
+  // SAVA step-by-step growth payment flow
+  const askGrowthAmt = evaluateSavaPaymentEntry({
+    query: 'I want to pay growth fund',
+    groupConfig: cfg,
+    netFinesOwedKes: 0,
+    outstandingLoanKes: 0,
+  });
+  assert.equal(askGrowthAmt.kind, 'ask_amount');
+  if (askGrowthAmt.kind === 'ask_amount') {
+    assert.equal(askGrowthAmt.guide.step, 'custom_growth_amount');
+    assert.equal(askGrowthAmt.guide.category, 'growth');
+    const stepReady = advanceSavaPaymentGuide(askGrowthAmt.guide, '450');
+    assert.equal(stepReady.kind, 'ready');
+    if (stepReady.kind === 'ready') {
+      assert.equal(stepReady.category, 'growth');
+      assert.equal(stepReady.amountKes, 450);
+    }
+  }
+
+  // Auto-reconcile linked growth request -> group_growth
+  const autoMatch = evaluateAutoReconcilableSubmission({
+    submission: {
+      id: 'sub_growth_1',
+      mpesaCode: 'UGROWTH999',
+      amountKes: 450,
+      senderName: 'Member One',
+      senderPhone: '254712345678',
+      recipientPhone: '0700111222',
+      recipientName: 'Treasurer',
+      txDate: '2027-01-04',
+      txTime: '10:00',
+      smsReceivedAtIso: '2027-01-04T10:00:00.000Z',
+      rawSummary: 'UGROWTH999 Confirmed. You have received Ksh450.00 from Member One.',
+      matchedMemberUid: 'member_1',
+      matchedMemberName: 'Member One',
+      matchedRequestId: 'req_growth_1',
+      matchingResult: 'exact_match',
+      matchingConfidence: 95,
+      matchingExplanation: 'Code matched',
+      candidateRequestIds: ['req_growth_1'],
+      processingStatus: 'pending_review',
+      sourceApp: 'allies_treasurer',
+      sourceDeviceId: 'device_1',
+      rejectionReason: '',
+      verifiedByUid: '',
+      verifiedByName: '',
+      postedEntityType: '',
+      postedEntityId: '',
+      receiptNumber: '',
+      submittedByUid: 'treas1',
+    },
+    members: [
+      {
+        uid: 'member_1',
+        displayName: 'Member One',
+        memberCode: 'SA-010',
+      },
+    ],
+    pendingRequests: [
+      {
+        id: 'req_growth_1',
+        memberUid: 'member_1',
+        memberName: 'Member One',
+        memberCode: 'SA-010',
+        category: 'growth',
+        amountKes: 450,
+        notes: 'Group Growth Fund contribution',
+        relatedEntityType: '',
+        relatedEntityId: '',
+        treasurerName: 'Treasurer',
+        treasurerPhone: '0700111222',
+        source: 'website',
+        selectedSimSlot: 1,
+        status: 'awaiting_verification',
+        mpesaCode: 'UGROWTH999',
+        rejectionReason: '',
+        verifiedByUid: '',
+        verifiedByName: '',
+        postedEntityType: '',
+        postedEntityId: '',
+      },
+    ],
+    groupConfig: cfg,
+    officialTreasurerPhone: '0700111222',
+    existingContributions: [],
+    existingTransactions: [],
+  });
+  assert.equal(autoMatch.eligible, true);
+  assert.equal(autoMatch.allocationAccount, 'group_growth');
+
+  // Verify Firestore rules, dashboards, and permission retry safeguards
+  const rulesSrc = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf-8');
+  assert.match(rulesSrc, /'growth'/);
+  assert.match(rulesSrc, /'GROUP_GROWTH_FUND'/);
+  assert.match(rulesSrc, /'group_growth'/);
+
+  const portalSvcSrc = readFileSync(resolve(process.cwd(), 'src/lib/portalService.ts'), 'utf-8');
+  assert.ok(portalSvcSrc.includes("req.category === 'growth'"));
+  assert.ok(portalSvcSrc.includes('getIdToken(true)'));
+  assert.ok(portalSvcSrc.includes('activeReqRef = doc(collection(db, \'paymentRequests\'))'));
+
+  const memberSrc = readFileSync(resolve(process.cwd(), 'src/components/MemberWorkspace.tsx'), 'utf-8');
+  assert.ok(memberSrc.includes("openPaymentModal('growth')"));
+  assert.ok(memberSrc.includes('Pay Growth Fund'));
+  assert.ok(memberSrc.includes("payCategory === 'growth'"));
+
+  const treasSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasurerWorkspace.tsx'), 'utf-8');
+  assert.ok(treasSrc.includes("req.category === 'growth'"));
+  assert.ok(treasSrc.includes("linkedReq?.category === 'growth'"));
+
+  const panelSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasuryManagementPanel.tsx'), 'utf-8');
+  assert.ok(panelSrc.includes('Group Growth ('));
+});
+
+test('SAVA mic gesture preservation + MediaRecorder transcription fallback, and M-Shwari/M-Pesa auto-sync replaces Manual Record', () => {
+  const savaSrc = readFileSync(resolve(process.cwd(), 'src/components/SavaChatbot.tsx'), 'utf-8');
+  assert.ok(savaSrc.includes('startMediaRecorderCapture'));
+  assert.ok(savaSrc.includes('/api/sava/transcribe'));
+  assert.ok(savaSrc.includes('isEmbeddedPreviewOrBlockedPolicy'));
+  assert.ok(savaSrc.includes('Open Portal in Chrome'));
+  // Ensure getUserMedia is NOT preceded by an async permissions.query inside handleToggleVoiceInput
+  const toggleIdx = savaSrc.indexOf('const handleToggleVoiceInput');
+  const toggleSlice = savaSrc.slice(toggleIdx, toggleIdx + 9500);
+  assert.ok(!toggleSlice.includes('perms.query'));
+
+  const serverSrc = readFileSync(resolve(process.cwd(), 'server.ts'), 'utf-8');
+  assert.ok(serverSrc.includes('/api/sava/transcribe'));
+  assert.ok(serverSrc.includes('gemini-3.5-transcribe'));
+
+  const treasSvcSrc = readFileSync(resolve(process.cwd(), 'src/lib/treasuryService.ts'), 'utf-8');
+  assert.ok(treasSvcSrc.includes('export async function syncVerifiedMpesaBalanceAfterPosting'));
+
+  const portalSvcSrc = readFileSync(resolve(process.cwd(), 'src/lib/portalService.ts'), 'utf-8');
+  assert.ok(portalSvcSrc.includes('syncVerifiedMpesaBalanceAfterPosting'));
+
+  const treasDashSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasurerWorkspace.tsx'), 'utf-8');
+  assert.ok(treasDashSrc.includes('handleQuickCheckMshwariBalance'));
+  assert.ok(treasDashSrc.includes('Confirm (*334#)'));
+  assert.ok(treasDashSrc.includes('M-Shwari Storage (Synced)'));
+  assert.ok(!treasDashSrc.includes('M-Shwari Holding (Manual Record)'));
+
+  const moneyFlowSrc = readFileSync(resolve(process.cwd(), 'src/components/MoneyFlowCommandCenter.tsx'), 'utf-8');
+  assert.ok(moneyFlowSrc.includes('M-Shwari Storage (Synced)'));
+  assert.ok(!moneyFlowSrc.includes('M-Shwari Holding (Manual Record)'));
+
+  const panelSrc = readFileSync(resolve(process.cwd(), 'src/components/TreasuryManagementPanel.tsx'), 'utf-8');
+  assert.ok(panelSrc.includes('Verified M-Pesa Balance'));
+  assert.ok(panelSrc.includes('Confirm (*334#)'));
+});
+
+test('PaymentRequest rules, blueprint, AllyMember USSD statuses, target=_top anchors, and growth URI stay aligned', () => {
+  const rulesSrc = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf-8');
+  const bp = JSON.parse(readFileSync(resolve(process.cwd(), 'firebase-blueprint.json'), 'utf-8'));
+  const payProps = bp.entities.PaymentRequestRecord.properties;
+
+  assert.deepEqual(payProps.category.enum, ['contribution', 'fine', 'loan_repayment', 'other', 'growth']);
+  assert.deepEqual(payProps.categoryId.enum, [
+    'WEEKLY_CONTRIBUTION',
+    'MEETING_PENALTY',
+    'LOAN_REPAYMENT',
+    'OTHER_GROUP_PAYMENT',
+    'GROUP_GROWTH_FUND',
+  ]);
+  for (const statusVal of ['launched', 'request_received', 'preparing_ussd', 'awaiting_pin', 'completed_awaiting_sms']) {
+    assert.ok(payProps.ussdStatus.enum.includes(statusVal), `blueprint missing ussdStatus ${statusVal}`);
+    assert.ok(rulesSrc.includes(`'${statusVal}'`), `rules missing ussdStatus ${statusVal}`);
+  }
+  assert.ok(rulesSrc.includes("'allymember_ussd', 'ally_member'"));
+  assert.ok(rulesSrc.includes("'Group Growth Fund', 'Other Approved Group Payment'"));
+
+  const growthUri = buildAllyMemberPayUri({
+    requestId: 'req_growth_test',
+    category: 'growth',
+    amountKes: 300,
+    simSlot: 1,
+    treasurerPhone: '0186458776',
+    treasurerName: 'Official Treasurer',
+    memberUid: 'uid123',
+    memberCode: 'SA-003',
+    memberName: 'Zacheus Okoth',
+    mode: 'background',
+  });
+  assert.ok(growthUri.startsWith('allymember://pay?'));
+  assert.ok(growthUri.includes('targetFund=group_growth'));
+  assert.ok(growthUri.includes('mode=background'));
+  assert.ok(growthUri.includes('overlay=translucent'));
+  assert.ok(growthUri.includes('keepWebsiteOpen=true'));
+
+  const portalSvcSrc = readFileSync(resolve(process.cwd(), 'src/lib/portalService.ts'), 'utf-8');
+  assert.ok(portalSvcSrc.includes("topAnchor.target = '_top'"));
+  assert.ok(portalSvcSrc.includes('selectedSimSlot: reuseSimSlot'));
+  assert.ok(portalSvcSrc.includes("tokenRes.claims?.email_verified !== true"));
+
+  const memberSrc = readFileSync(resolve(process.cwd(), 'src/components/MemberWorkspace.tsx'), 'utf-8');
+  assert.ok(memberSrc.includes('href={quickWeeklyPaymentMeta.directUri}\n                  target="_top"'));
+  assert.ok(memberSrc.includes('href={modalPayMeta.directUri}\n                      target="_top"'));
+  assert.ok(memberSrc.includes('href={retryUri}\n                          target="_top"'));
+
+  const savaSrc = readFileSync(resolve(process.cwd(), 'src/components/SavaChatbot.tsx'), 'utf-8');
+  assert.ok(savaSrc.includes("draft.category === 'growth'\n                                  ? 'group_growth'"));
+  assert.ok(savaSrc.includes('href={directAllyUri}\n                                target="_top"'));
+});
+
+test('Connect meeting creation, auto-link generation, clickable notices, and editable/emergency stored agendas', async () => {
+  // 1. Validate secure meeting ID & canonical link generation + round-trip parsing
+  const generatedId = generateSecureConnectMeetingId();
+  assert.match(generatedId, /^sac_[A-Za-z0-9_-]{16,120}$/);
+  const generatedUrl = buildCanonicalConnectJoinUrl(generatedId);
+  assert.equal(generatedUrl, `https://success-allies-2026-za.web.app/meeting/${generatedId}`);
+  assert.equal(extractMeetingIdFromPathname(`/meeting/${generatedId}`), generatedId);
+  assert.equal(parseMeetingIdFromInput(generatedUrl), generatedId);
+  assert.equal(parseMeetingIdFromInput(`https://success-allies-2026-za.web.app/#connect/${generatedId}`), generatedId);
+  assert.equal(extractConnectMeetingIdFromHash(`#connect/${generatedId}`), generatedId);
+  assert.equal(extractConnectMeetingIdFromSearch(`?connect=${generatedId}`), generatedId);
+  assert.equal(extractConnectMeetingIdFromSearch(`?meetingId=${generatedId}`), generatedId);
+
+  const sampleNotice = `Official Notice: Join tonight at ${generatedUrl} (starts 9:10 PM EAT). [ALLYMEMBER_MEETING_NOTICE | LINK=${generatedUrl}]`;
+  assert.equal(extractConnectMeetingIdFromText(sampleNotice), generatedId);
+  assert.equal(extractConnectJoinUrlFromText(sampleNotice), generatedUrl);
+  assert.equal(extractFirstHttpUrlFromText(sampleNotice), generatedUrl);
+
+  // 2. Validate POST /api/connect/meetings writes exact isValidConnectMeeting schema & handles 403 cleanly
+  const rulesText = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf-8');
+  const ruleBlock = rulesText.match(/function isValidConnectMeeting\(data\) \{[\s\S]*?\n    \}/)?.[0] || '';
+  assert.ok(ruleBlock.length > 0, 'isValidConnectMeeting must exist in firestore.rules');
+  const hasAllKeys = [...(ruleBlock.match(/hasAll\(\[([\s\S]*?)\]\)/)?.[1] || '').matchAll(/'([^']+)'/g)].map((m) => m[1]);
+  const hasOnlyKeys = [...(ruleBlock.match(/hasOnly\(\[([\s\S]*?)\]\)/)?.[1] || '').matchAll(/'([^']+)'/g)].map((m) => m[1]);
+
+  const writeCapture: {
+    value: { collection: string; docId: string; data: Record<string, unknown>; serverTimestampFields?: string[] } | null;
+  } = { value: null };
+  const okApp = express();
+  okApp.use(express.json());
+  okApp.use(
+    '/api/connect',
+    createConnectRouter({
+      verifyCallerMiddleware: (req, _res, next) => {
+        (req as unknown as { caller: Record<string, unknown> }).caller = {
+          uid: 'chair_uid_001',
+          email: 'chair@example.com',
+          emailVerified: true,
+          idToken: 'fake-token',
+          displayName: 'A', // intentionally 1-char to verify sanitization to >= 2 chars
+          role: 'chairperson',
+          status: 'approved',
+          memberCode: 'SA-001',
+        };
+        next();
+      },
+      commitWrite: async (writes) => {
+        const w = writes[0];
+        if (w.type === 'create') {
+          writeCapture.value = {
+            collection: w.collection,
+            docId: w.docId,
+            data: w.data,
+            serverTimestampFields: w.serverTimestampFields,
+          };
+        }
+      },
+    })
+  );
+
+  const okServer = okApp.listen(0);
+  const okPort = (okServer.address() as { port: number }).port;
+  try {
+    const resp = await fetch(`http://127.0.0.1:${okPort}/api/connect/meetings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Test 3',
+        description: "Let's meet together today so that we test whether it works",
+        agenda: 'No agenda today, we just test the features.',
+        scheduledDate: '2027-01-04',
+        startTime: '21:10',
+        expectedDurationMinutes: 60,
+        admissionMode: 'approved_members',
+        allowMemberScreenShare: false,
+        secretaryCanRecord: true,
+      }),
+    });
+    assert.equal(resp.status, 201);
+    const json = (await resp.json()) as { joinUrl: string; meeting: { meetingId: string; createdByName: string } };
+    assert.ok(json.joinUrl.startsWith('https://success-allies-2026-za.web.app/meeting/sac_'));
+    assert.equal(extractMeetingIdFromPathname(new URL(json.joinUrl).pathname), json.meeting.meetingId);
+    const written = writeCapture.value;
+    assert.ok(written, 'commitWrite must have been called');
+    assert.equal(written.collection, 'connectMeetings');
+    const actualKeys = [...Object.keys(written.data), ...(written.serverTimestampFields || [])];
+    assert.deepEqual(
+      hasAllKeys.filter((k) => !actualKeys.includes(k)),
+      [],
+      'meeting payload must satisfy all hasAll keys in isValidConnectMeeting'
+    );
+    assert.deepEqual(
+      actualKeys.filter((k) => !hasOnlyKeys.includes(k)),
+      [],
+      'meeting payload must not include extra keys rejected by hasOnly in isValidConnectMeeting'
+    );
+    assert.ok(String(written.data.createdByName).length >= 2, 'createdByName must be >= 2 chars');
+  } finally {
+    okServer.close();
+  }
+
+  // 2b. Verify structured 403 diagnostic when Firestore commit denies permissions
+  const deniedApp = express();
+  deniedApp.use(express.json());
+  deniedApp.use(
+    '/api/connect',
+    createConnectRouter({
+      verifyCallerMiddleware: (req, _res, next) => {
+        (req as unknown as { caller: Record<string, unknown> }).caller = {
+          uid: 'sec_uid_002',
+          email: 'sec@example.com',
+          emailVerified: true,
+          idToken: 'fake-token',
+          displayName: 'Grace Secretary',
+          role: 'secretary',
+          status: 'approved',
+          memberCode: 'SA-002',
+        };
+        next();
+      },
+      commitWrite: async () => {
+        throw new Error('Firestore commit failed (403): {"error":{"code":403,"message":"Missing or insufficient permissions.","status":"PERMISSION_DENIED"}}');
+      },
+    })
+  );
+  const deniedServer = deniedApp.listen(0);
+  const deniedPort = (deniedServer.address() as { port: number }).port;
+  try {
+    const resp = await fetch(`http://127.0.0.1:${deniedPort}/api/connect/meetings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Permission Test Meeting',
+        description: 'Testing 403 response shape',
+        agenda: 'Agenda item 1',
+        scheduledDate: '2027-01-04',
+        startTime: '21:10',
+        expectedDurationMinutes: 60,
+      }),
+    });
+    assert.equal(resp.status, 403);
+    const json = (await resp.json()) as { code?: string; role?: string; error?: string };
+    assert.equal(json.code, 'PERMISSION_DENIED');
+    assert.equal(json.role, 'secretary');
+    assert.ok(String(json.error).includes('firestore.rules'));
+  } finally {
+    deniedServer.close();
+  }
+
+  // 3. Verify Connect catalog reflects Secretary-edited stored agendas & emergency agendas
+  const mergedSlots = mergeStoredAgendasWithDefaults(APPROVED_2027_MEETINGS, [
+    {
+      agendaId: 'AG_SA-2027-01',
+      meetingNumber: 'SA-2027-01',
+      date: '2027-01-04',
+      startEatTime: '21:10 EAT',
+      title: 'Kickoff Edited by Secretary',
+      phaseLabel: 'Phase 1 Updated',
+      agendaPoints: ['Amended opening item', 'Updated savings checkpoint'],
+      expectedDecisionOutput: 'Ratify updated kickoff plan',
+      isCustom: false,
+      updatedByUid: 'sec_1',
+      updatedByName: 'Secretary',
+    },
+    {
+      agendaId: 'AG_SA-EMERG-270105',
+      meetingNumber: 'SA-EMERG-270105',
+      date: '2027-01-05',
+      startEatTime: '20:30 EAT',
+      title: 'Emergency M-Shwari Verification Sitting',
+      phaseLabel: 'Emergency Meeting Agenda',
+      agendaPoints: ['Urgent treasury update', 'Resolution vote'],
+      expectedDecisionOutput: 'Approve action plan',
+      isCustom: true,
+      updatedByUid: 'sec_1',
+      updatedByName: 'Secretary',
+    },
+  ]);
+
+  const catalog = buildUpcomingAgendasCatalog({
+    fromDateIso: '2027-01-01',
+    sourceFilter: 'roadmap',
+    storedAgendaSlots: mergedSlots,
+  });
+  const editedItem = catalog.find((i) => i.meetingNumber === 'SA-2027-01');
+  assert.ok(editedItem);
+  assert.equal(editedItem.title, 'Kickoff Edited by Secretary');
+  assert.equal(editedItem.sourceLabel, 'Edited Stored Agenda');
+  const emergencyItem = catalog.find((i) => i.meetingNumber === 'SA-EMERG-270105');
+  assert.ok(emergencyItem);
+  assert.equal(emergencyItem.title, 'Emergency M-Shwari Verification Sitting');
+  assert.equal(emergencyItem.sourceLabel, 'Custom / Emergency Agenda');
+
+  // 4. Verify UI wiring for clickable/copyable notices, Firestore fallback, and Connect agenda editing
+  const sharedViewsSrc = readFileSync(resolve(process.cwd(), 'src/components/SharedViews.tsx'), 'utf-8');
+  assert.ok(sharedViewsSrc.includes('LinkifiedNoticeText'));
+  assert.ok(sharedViewsSrc.includes('NoticeMeetingLinkBar'));
+
+  const memberSrc = readFileSync(resolve(process.cwd(), 'src/components/MemberWorkspace.tsx'), 'utf-8');
+  assert.ok(memberSrc.includes('LinkifiedNoticeText'));
+  assert.ok(memberSrc.includes('NoticeMeetingLinkBar'));
+
+  const connectSvcSrc = readFileSync(resolve(process.cwd(), 'src/lib/connectService.ts'), 'utf-8');
+  assert.ok(connectSvcSrc.includes('createConnectMeetingDirectFirestore'));
+
+  const connectWsSrc = readFileSync(resolve(process.cwd(), 'src/components/connect/ConnectWorkspace.tsx'), 'utf-8');
+  assert.ok(connectWsSrc.includes('+ Emergency Agenda'));
+  assert.ok(connectWsSrc.includes('handleSaveStoredAgendaInConnect'));
+  assert.ok(connectWsSrc.includes('storedAgendaSlots: mergedAgendas'));
+
+  const portalSrc = readFileSync(resolve(process.cwd(), 'src/components/AuthenticatedPortal.tsx'), 'utf-8');
+  assert.ok(portalSrc.includes('storedAgendas={storedAgendas}'));
+  assert.ok(portalSrc.includes('connectAutoCreateRef.current.delete(input.scheduledDate)'));
+
+  const linkifierSrc = readFileSync(resolve(process.cwd(), 'src/components/LinkifiedNoticeText.tsx'), 'utf-8');
+  assert.ok(!linkifierSrc.includes('dangerouslySetInnerHTML'), 'LinkifiedNoticeText must never inject raw HTML');
+});
+
+test('Firestore-first AllyMember launches across all 5 categories and duplicate Admin exclusion', () => {
+  // 1. Admin account (shares Treasurer identity) is excluded from all member rosters,
+  //    payments, attendance, notices, SMS, and backup Treasurer candidates, while Treasurer stays counted once.
+  const adminAccount = {
+    uid: 'vvbBHgG4s5gS0GXBzFVnhZW0Vt83',
+    displayName: 'Zacheus Okoth Admin',
+    email: 'axiomnetworksltd@gmail.com',
+    role: 'admin' as const,
+    status: 'approved' as const,
+    memberCode: 'SA-003',
+    joinedDate: '2026-10-26',
+  };
+  const treasurerAccount = {
+    uid: '70OHV9dOniaFm2nc1J3cSRHA3RD3',
+    displayName: 'John Okise',
+    email: 'treasurer@example.com',
+    role: 'treasurer' as const,
+    status: 'approved' as const,
+    memberCode: 'SA-002',
+    joinedDate: '2026-10-26',
+  };
+  const secretaryAccount = {
+    uid: 'sec-uid-001',
+    displayName: 'Zachary Otieno',
+    email: 'sec@example.com',
+    role: 'secretary' as const,
+    status: 'approved' as const,
+    memberCode: 'SA-004',
+    joinedDate: '2026-10-26',
+  };
+  const memberAccount = {
+    uid: 'mem-uid-001',
+    displayName: 'Mary Achieng',
+    email: 'mary@example.com',
+    role: 'member' as const,
+    status: 'approved' as const,
+    memberCode: 'SA-005',
+    joinedDate: '2026-10-26',
+  };
+
+  assert.equal(isExcludedDuplicateMemberAccount(adminAccount), true);
+  assert.equal(isCountedApprovedMember(adminAccount), false);
+  assert.equal(getExcludedMemberReason(adminAccount), EXCLUDED_ADMIN_DUPLICATE_REASON);
+  assert.equal(isExcludedDuplicateMemberAccount(treasurerAccount), false);
+  assert.equal(isCountedApprovedMember(treasurerAccount), true);
+  assert.equal(isCountedApprovedMember(secretaryAccount), true);
+  assert.equal(isCountedApprovedMember(memberAccount), true);
+
+  const dir = [adminAccount, treasurerAccount, secretaryAccount, memberAccount];
+  assert.deepEqual(
+    filterCountedApprovedMembers(dir).map((m) => m.uid),
+    ['70OHV9dOniaFm2nc1J3cSRHA3RD3', 'sec-uid-001', 'mem-uid-001']
+  );
+
+  const roster = deriveAttendanceRosterForDate('2027-01-04', dir, [], []);
+  assert.equal(roster.absentNames.includes('Zacheus Okoth Admin'), false);
+  assert.equal(roster.absentNames.includes('John Okise'), true);
+  assert.equal(roster.absentCount, 3);
+
+  const recipients = computeNoticeRecipientUids('all_approved', dir, 'sec-uid-001');
+  assert.equal(recipients.includes(adminAccount.uid), false);
+  assert.equal(recipients.includes(treasurerAccount.uid), true);
+
+  const continuity = evaluateBackupTreasurerContinuity(dir);
+  assert.equal(
+    continuity.eligibleCandidates.some((m) => m.uid === adminAccount.uid),
+    false
+  );
+
+  // 2. All 5 payment categories map cleanly to standardized payment_requests categories allowed by firestore.rules
+  const rulesText = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf-8');
+  const expectedPairs: Array<[Parameters<typeof mapLegacyCategoryToStandardCategory>[0]['category'], number, string]> = [
+    ['contribution', 200, 'Weekly Contribution'],
+    ['fine', 50, 'Late Penalty Fee'],
+    ['loan_repayment', 200, 'Partial Loan Repayment'],
+    ['growth', 150, 'Group Growth Fund'],
+    ['other', 300, 'Other Approved Group Payment'],
+  ];
+  for (const [category, amountKes, stdLabel] of expectedPairs) {
+    const std = mapLegacyCategoryToStandardCategory({ category, amountKes });
+    assert.equal(std, stdLabel, `${category} must map to ${stdLabel}`);
+    assert.ok(rulesText.includes(`'${stdLabel}'`), `firestore.rules must allow '${stdLabel}'`);
+    assert.equal(mapStandardCategoryToLegacyCategory(std!), category);
+  }
+
+  // 3. MemberWorkspace & SavaChatbot persist to Firestore BEFORE launching AllyMember
+  const memberSrc = readFileSync(resolve(process.cwd(), 'src/components/MemberWorkspace.tsx'), 'utf-8');
+  const quickFnStart = memberSrc.indexOf('const handleQuickWeeklyTrigger');
+  const quickFnBody = memberSrc.slice(quickFnStart, memberSrc.indexOf('const persistModalPaymentRequest'));
+  assert.ok(quickFnBody.includes('e?.preventDefault()'), 'Quick weekly button must prevent premature launch before Firestore write');
+  assert.ok(
+    quickFnBody.indexOf('await createPaymentRequest') < quickFnBody.indexOf('launchAllyMemberApp(confirmedUri)'),
+    'Quick weekly button must await createPaymentRequest BEFORE launchAllyMemberApp'
+  );
+  const modalFnStart = memberSrc.indexOf('const persistModalPaymentRequest');
+  const modalFnBody = memberSrc.slice(modalFnStart, memberSrc.indexOf('const handleSubmitPaymentForm'));
+  assert.ok(
+    modalFnBody.indexOf('await createPaymentRequest') < modalFnBody.indexOf('launchAllyMemberApp(confirmedUri)'),
+    'Modal submit must await createPaymentRequest BEFORE launchAllyMemberApp'
+  );
+  assert.ok(memberSrc.includes('confirmedPayUriByReqId[activeRequestId]'));
+  assert.ok(!memberSrc.includes('href={modalPayMeta.directUri || quickWeeklyPaymentMeta.directUri}'));
+
+  const savaSrc = readFileSync(resolve(process.cwd(), 'src/components/SavaChatbot.tsx'), 'utf-8');
+  const savaConfirmStart = savaSrc.indexOf('const handleConfirmAndTriggerPayment');
+  const savaConfirmBody = savaSrc.slice(savaConfirmStart, savaSrc.indexOf('const handleSubmitSavaMpesaCode'));
+  assert.ok(
+    savaConfirmBody.indexOf('await createPaymentRequest') < savaConfirmBody.indexOf('launchAllyMemberApp(confirmedAllyUri)'),
+    'SAVA confirm button must await createPaymentRequest BEFORE launchAllyMemberApp'
+  );
+
+  // 4. SMS auto-matching excludes Admin duplicate account
+  const portalSrc = readFileSync(resolve(process.cwd(), 'src/components/AuthenticatedPortal.tsx'), 'utf-8');
+  assert.ok(portalSrc.includes('const memberProfiles = filterCountedApprovedMembers(directory).map'));
+
+  // 5. Chairperson Manage Roles explains Admin exclusion clearly
+  const chairSrc = readFileSync(resolve(process.cwd(), 'src/components/ChairpersonWorkspace.tsx'), 'utf-8');
+  assert.ok(chairSrc.includes('getExcludedMemberReason(u)'));
 });
 
 

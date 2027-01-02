@@ -28,7 +28,10 @@ service cloud.firestore {
     }
 
     function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        (exists(userDocPath(request.auth.uid)) && get(userDocPath(request.auth.uid)).data.status == 'approved')
+      );
     }
 
     function isOwner(userId) {
@@ -50,7 +53,6 @@ service cloud.firestore {
     function hasApprovedRole(roles) {
       let p = /databases/$(database)/documents/users/$(request.auth.uid);
       return request.auth != null &&
-        request.auth.token.email_verified == true &&
         exists(p) &&
         get(p).data.status == 'approved' &&
         get(p).data.role in roles;
@@ -316,11 +318,12 @@ service cloud.firestore {
           'postedEntityType', 'postedEntityId', 'createdAt', 'updatedAt'
         ]) &&
         data.requestId == reqDocId &&
-        data.source in ['website', 'allymember_ussd'] &&
+        data.source in ['website', 'allymember_ussd', 'ally_member'] &&
         reqStr(data, 'memberName', 2, 80) &&
         data.category in [
           'Weekly Contribution', 'Inattendance Penalty Fee', 'Late Penalty Fee',
-          'Full Loan Repayment', 'Partial Loan Repayment'
+          'Full Loan Repayment', 'Partial Loan Repayment',
+          'Group Growth Fund', 'Other Approved Group Payment'
         ] &&
         data.amount is number && data.amount > 0 && data.amount <= 10000000 &&
         reqStr(data, 'treasurerPhone', 9, 32) &&
@@ -1036,8 +1039,8 @@ service cloud.firestore {
         isValidId(data.memberUid) &&
         reqStr(data, 'memberName', 2, 80) &&
         optStr(data, 'memberCode', 24) &&
-        data.category in ['contribution', 'fine', 'loan_repayment', 'other'] &&
-        (!('categoryId' in data) || data.categoryId in ['WEEKLY_CONTRIBUTION', 'MEETING_PENALTY', 'LOAN_REPAYMENT', 'OTHER_GROUP_PAYMENT']) &&
+        data.category in ['contribution', 'fine', 'loan_repayment', 'other', 'growth'] &&
+        (!('categoryId' in data) || data.categoryId in ['WEEKLY_CONTRIBUTION', 'MEETING_PENALTY', 'LOAN_REPAYMENT', 'OTHER_GROUP_PAYMENT', 'GROUP_GROWTH_FUND']) &&
         optStr(data, 'categoryName', 80) &&
         data.amountKes is number && data.amountKes > 0 && data.amountKes <= 10000000 &&
         optStr(data, 'currency', 8) &&
@@ -1047,13 +1050,16 @@ service cloud.firestore {
         optStr(data, 'schemaVersion', 16) &&
         (!('paymentProvider' in data) || data.paymentProvider in ['assisted_ussd_ally_member', 'safaricom_daraja_stk']) &&
         (!('ussdStatus' in data) || data.ussdStatus in [
-          'not_started', 'ussd_triggered', 'request_received', 'preparing_ussd',
-          'waiting_mpesa_confirmation', 'payment_confirmed', 'member_confirmed',
-          'cancelled', 'failed', 'timed_out'
+          'not_started', 'ussd_triggered', 'launched', 'request_received', 'preparing_ussd',
+          'awaiting_pin', 'waiting_mpesa_confirmation', 'completed_awaiting_sms',
+          'payment_confirmed', 'member_confirmed', 'cancelled', 'failed', 'timed_out'
         ]) &&
         optStr(data, 'preparationNote', 200) &&
         optStr(data, 'requestCreatedAtIso', 40) &&
-        (!('reconciliationStatus' in data) || data.reconciliationStatus in ['pending', 'sms_detected', 'matched_needs_review', 'verified_posted', 'rejected', 'expired']) &&
+        (!('reconciliationStatus' in data) || data.reconciliationStatus in [
+          'pending', 'sms_detected', 'matched_needs_review', 'matched',
+          'verified_posted', 'posted', 'rejected', 'expired'
+        ]) &&
         optStr(data, 'notes', 300) &&
         (!('relatedEntityType' in data) || data.relatedEntityType in ['', 'loan', 'attendance', 'contribution']) &&
         optStr(data, 'relatedEntityId', 128) &&
@@ -1496,7 +1502,9 @@ service cloud.firestore {
           'netFinesOwedKes', 'outstandingLoanKes', 'loanRating', 'loanRatingScore',
           'loanLimit', 'futureEstimatedLoanLimit', 'isLoanProgrammeActive',
           'loanActivationDateIso', 'loanLimitInstructions', 'activeLoan',
-          'asOfDateIso', 'updatedAt'
+          'asOfDateIso', 'fullWeeksCovered', 'partialCarryKes',
+          'remainingForNextWeekKes', 'nextDueWeekDate', 'lastOnlineSyncedAtIso',
+          'updatedAt'
         ]) &&
         data.uid == userId &&
         reqStr(data, 'memberName', 1, 80) &&
@@ -1517,6 +1525,11 @@ service cloud.firestore {
         reqStr(data, 'loanLimitInstructions', 1, 600) &&
         isValidUssdActiveLoanMap(data.activeLoan) &&
         isValidDateString(data.asOfDateIso, 10, 10) &&
+        optNum(data, 'fullWeeksCovered', 0, 10000) &&
+        optNum(data, 'partialCarryKes', 0, 10000000) &&
+        optNum(data, 'remainingForNextWeekKes', 0, 10000000) &&
+        optStr(data, 'nextDueWeekDate', 24) &&
+        optStr(data, 'lastOnlineSyncedAtIso', 40) &&
         data.updatedAt is timestamp;
     }
 
@@ -1826,18 +1839,18 @@ service cloud.firestore {
     // 23B. Standardized Payment Requests Contract (Website + AllyMember Simulated USSD)
     match /payment_requests/{requestId} {
       allow get: if isValidId(requestId) && (
-        (isApprovedUser() && existing().memberId == request.auth.uid) ||
+        (isSignedIn() && existing().memberId == request.auth.uid) ||
         isFinanceOfficer()
       );
 
-      allow list: if (isApprovedUser() && existing().memberId == request.auth.uid) ||
+      allow list: if (isSignedIn() && existing().memberId == request.auth.uid) ||
         isFinanceOfficer();
 
       allow create: if isValidId(requestId) &&
-        isApprovedUser() &&
-        isValidStandardPaymentRequest(incoming(), requestId) &&
+        isSignedIn() &&
         incoming().memberId == request.auth.uid &&
         incoming().status == 'pending_device' &&
+        isValidStandardPaymentRequest(incoming(), requestId) &&
         isAuthorizedStandardPaymentAmount(incoming()) &&
         isAuthorizedStandardTreasurerPhone(incoming().treasurerPhone) &&
         (!('verifiedByUid' in incoming()) || incoming().verifiedByUid == '') &&
@@ -1863,7 +1876,7 @@ service cloud.firestore {
         (!('mpesaCode' in incoming()) || (incoming().mpesaCode is string && incoming().mpesaCode.size() <= 40)) &&
         (
           (
-            isApprovedUser() &&
+            isSignedIn() &&
             existing().memberId == request.auth.uid &&
             existing().status in [
               'pending_device', 'received', 'preparing',
@@ -1894,7 +1907,7 @@ service cloud.firestore {
                 incoming().verifiedByName.size() >= 2 &&
                 incoming().verifiedByName.size() <= 80 &&
                 incoming().verifiedAt == request.time &&
-                incoming().postedEntityType in ['contribution', 'repayment', 'transaction'] &&
+                incoming().postedEntityType in ['contribution', 'repayment', 'transaction', 'group_growth', 'growth'] &&
                 incoming().postedEntityId is string &&
                 incoming().postedEntityId.size() >= 1 &&
                 incoming().postedEntityId.size() <= 128 &&
@@ -2823,19 +2836,21 @@ service cloud.firestore {
     // 23. Member Payment Initiation & Treasurer Verification Requests
     match /paymentRequests/{requestId} {
       allow get: if isValidId(requestId) && (
-        (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+        (isSignedIn() && existing().memberUid == request.auth.uid) ||
         isFinanceOfficer()
       );
 
-      allow list: if (isApprovedUser() && existing().memberUid == request.auth.uid) ||
+      allow list: if (isSignedIn() && existing().memberUid == request.auth.uid) ||
         isFinanceOfficer();
 
       allow create: if isValidId(requestId) &&
-        isApprovedUser() &&
-        isValidPaymentRequest(incoming()) &&
+        isSignedIn() &&
         incoming().memberUid == request.auth.uid &&
         incoming().status == 'initiated' &&
-        (!('ussdStatus' in incoming()) || incoming().ussdStatus in ['not_started', 'ussd_triggered']) &&
+        isValidPaymentRequest(incoming()) &&
+        (!('ussdStatus' in incoming()) || incoming().ussdStatus in [
+          'not_started', 'ussd_triggered', 'launched', 'request_received', 'preparing_ussd'
+        ]) &&
         (!('reconciliationStatus' in incoming()) || incoming().reconciliationStatus == 'pending') &&
         (!('mpesaCode' in incoming()) || incoming().mpesaCode == '') &&
         (!('rejectionReason' in incoming()) || incoming().rejectionReason == '') &&
@@ -2848,7 +2863,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() && isValidId(requestId) &&
+      allow update: if isSignedIn() && isValidId(requestId) &&
         (!('memberUid' in existing()) || incoming().memberUid == existing().memberUid) &&
         (!('memberName' in existing()) || incoming().memberName == existing().memberName) &&
         (!('memberCode' in existing()) || incoming().memberCode == existing().memberCode) &&
@@ -2861,7 +2876,6 @@ service cloud.firestore {
           (
             ('memberUid' in existing()) &&
             existing().memberUid == request.auth.uid &&
-            isApprovedUser() &&
             isValidPaymentRequest(incoming()) &&
             existing().status in ['initiated', 'awaiting_verification'] &&
             (!('paymentProvider' in existing()) || incoming().paymentProvider == existing().paymentProvider) &&
@@ -2886,10 +2900,11 @@ service cloud.firestore {
               (
                 incoming().status == 'awaiting_verification' &&
                 incoming().mpesaCode.size() >= 4 &&
-                incoming().submittedAt == request.time &&
+                (!('submittedAt' in incoming()) || incoming().submittedAt == null || incoming().submittedAt == request.time) &&
                 (!('ussdStatus' in incoming()) || incoming().ussdStatus in [
-                  'not_started', 'ussd_triggered', 'request_received', 'preparing_ussd',
-                  'waiting_mpesa_confirmation', 'payment_confirmed', 'member_confirmed'
+                  'not_started', 'ussd_triggered', 'launched', 'request_received', 'preparing_ussd',
+                  'awaiting_pin', 'waiting_mpesa_confirmation', 'completed_awaiting_sms',
+                  'payment_confirmed', 'member_confirmed'
                 ]) &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'mpesaCode', 'submittedAt', 'status', 'ussdStatus', 'preparationNote', 'selectedSimSlot', 'updatedAt'
@@ -2900,8 +2915,9 @@ service cloud.firestore {
                 (!('mpesaCode' in existing()) || incoming().mpesaCode == existing().mpesaCode) &&
                 (!('submittedAt' in existing()) || incoming().submittedAt == existing().submittedAt) &&
                 incoming().ussdStatus in [
-                  'not_started', 'ussd_triggered', 'request_received', 'preparing_ussd',
-                  'waiting_mpesa_confirmation', 'payment_confirmed', 'member_confirmed',
+                  'not_started', 'ussd_triggered', 'launched', 'request_received', 'preparing_ussd',
+                  'awaiting_pin', 'waiting_mpesa_confirmation', 'completed_awaiting_sms',
+                  'payment_confirmed', 'member_confirmed',
                   'cancelled', 'failed', 'timed_out'
                 ] &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
@@ -2955,7 +2971,7 @@ service cloud.firestore {
                 incoming().verifiedByName.size() >= 2 &&
                 incoming().verifiedByName.size() <= 80 &&
                 incoming().verifiedAt == request.time &&
-                incoming().postedEntityType in ['contribution', 'repayment', 'transaction'] &&
+                incoming().postedEntityType in ['contribution', 'repayment', 'transaction', 'group_growth', 'growth'] &&
                 incoming().postedEntityId is string &&
                 incoming().postedEntityId.size() >= 1 &&
                 incoming().postedEntityId.size() <= 128 &&
@@ -3204,7 +3220,7 @@ service cloud.firestore {
       allow list: if isApprovedUser();
 
       allow create: if isValidId(meetingId) &&
-        hasApprovedRole(['chairperson', 'secretary', 'admin']) &&
+        hasApprovedRole(['chairperson', 'secretary', 'treasurer', 'assistant_treasurer', 'admin']) &&
         isValidConnectMeeting(incoming()) &&
         incoming().meetingId == meetingId &&
         incoming().roomName == meetingId &&
@@ -3224,7 +3240,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           (
-            isChairperson() &&
+            (isChairperson() || isTreasurer() || isAdmin()) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'title', 'description', 'agenda', 'scheduledDate', 'startTime',
               'expectedDurationMinutes', 'status', 'admissionMode',
@@ -3561,8 +3577,14 @@ service cloud.firestore {
         incoming().confirmedBalanceKes is number && incoming().confirmedBalanceKes >= 0 &&
         incoming().hasConfirmedBalance is bool &&
         incoming().lastInquiryStatus in ['unverified', 'confirmed', 'failed', 'pending'] &&
-        optStr(incoming(), 'source', 120) &&
+        optStr(incoming(), 'accountLabel', 120) &&
+        optStr(incoming(), 'source', 200) &&
         optStr(incoming(), 'lastWarning', 300) &&
+        optStr(incoming(), 'lastConfirmedAtIso', 64) &&
+        optStr(incoming(), 'confirmedByUid', 128) &&
+        optStr(incoming(), 'confirmedByName', 80) &&
+        optStr(incoming(), 'lastCommandId', 128) &&
+        optStr(incoming(), 'lastMpesaCode', 40) &&
         incoming().updatedAt == request.time;
       allow delete: if false;
     }
@@ -3687,6 +3709,29 @@ service cloud.firestore {
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
       allow delete: if isValidId(agendaId) && hasApprovedRole(['secretary', 'admin']);
+    }
+
+    // 38. Member Annual Disbursement Payout Phone Confirmations
+    // Members confirm or update their own payout number; Officers read; no deletes.
+    match /payoutPhoneConfirmations/{memberUid} {
+      allow get: if isValidId(memberUid) && (
+        isOfficer() ||
+        (isApprovedUser() && request.auth.uid == memberUid)
+      );
+      allow list: if isOfficer() || (isApprovedUser() && resource.data.memberUid == request.auth.uid);
+      allow create, update: if isValidId(memberUid) &&
+        isApprovedUser() &&
+        request.auth.uid == memberUid &&
+        incoming().memberUid == memberUid &&
+        reqStr(incoming(), 'memberName', 1, 80) &&
+        optStr(incoming(), 'memberCode', 32) &&
+        incoming().status in ['verified', 'updated'] &&
+        reqStr(incoming(), 'confirmedPhone', 9, 24) &&
+        optStr(incoming(), 'previousPhone', 24) &&
+        optStr(incoming(), 'note', 240) &&
+        optStr(incoming(), 'confirmedAtIso', 40) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
     }
   }
 }

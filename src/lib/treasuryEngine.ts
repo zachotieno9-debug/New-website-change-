@@ -1026,3 +1026,90 @@ export function evaluateBackupTreasurerContinuity(
   };
 }
 
+export interface DisbursementFundingReadiness {
+  totalSavingsNeededKes: number;
+  verifiedMpesaHoldingKes: number;
+  confirmedMshwariKes: number;
+  hasConfirmedMshwari: boolean;
+  totalAvailableLiquidityKes: number;
+  shortfallKes: number;
+  surplusKes: number;
+  recommendedMshwariWithdrawalKes: number;
+  isMpesaSufficient: boolean;
+  isTotalLiquiditySufficient: boolean;
+  isOverWithdrawalRisk: boolean;
+  overWithdrawalKes: number;
+  statusMessage: string;
+}
+
+/**
+ * Compares total individual savings needed for annual disbursement (excluding Group Growth)
+ * against verified M-Pesa holding balance and confirmed M-Shwari balance so the Treasurer
+ * never over-withdraws or runs short during payouts.
+ */
+export function computeDisbursementFundingReadiness(params: {
+  totalSavingsNeededKes: number;
+  verifiedMpesaHoldingKes: number;
+  confirmedMshwariKes: number;
+  hasConfirmedMshwari: boolean;
+  pendingApprovedWithdrawalKes?: number;
+}): DisbursementFundingReadiness {
+  const totalSavingsNeededKes = roundKes(Math.max(0, Number(params.totalSavingsNeededKes) || 0));
+  const verifiedMpesaHoldingKes = roundKes(Math.max(0, Number(params.verifiedMpesaHoldingKes) || 0));
+  const confirmedMshwariKes = params.hasConfirmedMshwari
+    ? roundKes(Math.max(0, Number(params.confirmedMshwariKes) || 0))
+    : 0;
+  const pendingApprovedWithdrawalKes = roundKes(
+    Math.max(0, Number(params.pendingApprovedWithdrawalKes) || 0)
+  );
+
+  const totalAvailableLiquidityKes = roundKes(verifiedMpesaHoldingKes + confirmedMshwariKes);
+  const recommendedMshwariWithdrawalKes = roundKes(
+    Math.max(0, totalSavingsNeededKes - verifiedMpesaHoldingKes)
+  );
+  const shortfallKes = roundKes(Math.max(0, totalSavingsNeededKes - totalAvailableLiquidityKes));
+  const surplusKes = roundKes(Math.max(0, totalAvailableLiquidityKes - totalSavingsNeededKes));
+  const isMpesaSufficient = verifiedMpesaHoldingKes >= totalSavingsNeededKes;
+  const isTotalLiquiditySufficient =
+    params.hasConfirmedMshwari && totalAvailableLiquidityKes >= totalSavingsNeededKes;
+
+  const overWithdrawalKes = roundKes(
+    Math.max(0, pendingApprovedWithdrawalKes - recommendedMshwariWithdrawalKes)
+  );
+  const isOverWithdrawalRisk = overWithdrawalKes > 0.01;
+
+  let statusMessage = '';
+  if (totalSavingsNeededKes <= 0) {
+    statusMessage = 'No individual savings balances are currently queued for disbursement.';
+  } else if (isMpesaSufficient) {
+    statusMessage = `Verified M-Pesa holding (KSh ${verifiedMpesaHoldingKes.toLocaleString('en-KE')}) covers all individual savings needed (KSh ${totalSavingsNeededKes.toLocaleString('en-KE')}). No M-Shwari withdrawal is needed.`;
+  } else if (!params.hasConfirmedMshwari) {
+    statusMessage = `M-Pesa holding is short by KSh ${recommendedMshwariWithdrawalKes.toLocaleString('en-KE')}. Confirm the live M-Shwari balance via *334# first before withdrawing KSh ${recommendedMshwariWithdrawalKes.toLocaleString('en-KE')}.`;
+  } else if (shortfallKes > 0) {
+    statusMessage = `Liquidity shortage of KSh ${shortfallKes.toLocaleString('en-KE')}. Even after withdrawing all KSh ${confirmedMshwariKes.toLocaleString('en-KE')} from M-Shwari, total available cash is below the KSh ${totalSavingsNeededKes.toLocaleString('en-KE')} individual savings needed.`;
+  } else {
+    statusMessage = `Ready to fund: withdraw exactly KSh ${recommendedMshwariWithdrawalKes.toLocaleString('en-KE')} from M-Shwari (with Chairperson & Secretary approval) to cover the KSh ${totalSavingsNeededKes.toLocaleString('en-KE')} payout.`;
+  }
+
+  if (isOverWithdrawalRisk) {
+    statusMessage += ` Warning: queued/approved withdrawal exceeds the exact requirement by KSh ${overWithdrawalKes.toLocaleString('en-KE')}.`;
+  }
+
+  return {
+    totalSavingsNeededKes,
+    verifiedMpesaHoldingKes,
+    confirmedMshwariKes,
+    hasConfirmedMshwari: params.hasConfirmedMshwari,
+    totalAvailableLiquidityKes,
+    shortfallKes,
+    surplusKes,
+    recommendedMshwariWithdrawalKes,
+    isMpesaSufficient,
+    isTotalLiquiditySufficient,
+    isOverWithdrawalRisk,
+    overWithdrawalKes,
+    statusMessage,
+  };
+}
+
+

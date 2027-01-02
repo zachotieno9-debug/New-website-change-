@@ -3,9 +3,12 @@ import {
   collection,
   doc,
   getDoc,
+  getDocs,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 import { auth } from './firebaseAuth';
 import { db } from './firebase';
@@ -23,8 +26,11 @@ import type {
   UserAccount,
 } from '../types/portal';
 import {
+  AUTO_SCHEDULED_MEETING_MARKER,
+  buildCanonicalConnectJoinUrl,
   computeAttendanceDurationDelta,
   computeUpdatedReconnectAttendance,
+  generateSecureConnectMeetingId,
 } from './connectHelpers';
 import {
   deriveAttendanceRosterForDate,
@@ -108,6 +114,144 @@ export async function fetchConnectStatus(): Promise<ConnectReadinessStatus> {
   return connectFetch<ConnectReadinessStatus>('/api/connect/status', { method: 'GET' });
 }
 
+async function createConnectMeetingDirectFirestore(params: {
+  title: string;
+  description: string;
+  agenda: string;
+  scheduledDate: string;
+  startTime: string;
+  expectedDurationMinutes: number;
+  admissionMode: 'approved_members' | 'chairperson_approval';
+  allowMemberScreenShare: boolean;
+  secretaryCanRecord: boolean;
+}): Promise<{ meeting: ConnectMeetingRecord; joinUrl: string }> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('You must be signed in to create a Success Allies Connect meeting.');
+  }
+
+  const title = String(params.title || '').trim().slice(0, 140);
+  const description = String(params.description || '').trim().slice(0, 600);
+  const agenda = String(params.agenda || '').trim().slice(0, 2000);
+  const scheduledDate = String(params.scheduledDate || '').trim();
+  const startTime = String(params.startTime || '').trim().slice(0, 32);
+  const expectedDurationMinutes = Math.round(Number(params.expectedDurationMinutes || 60));
+
+  if (title.length < 3) {
+    throw new Error('Meeting title must be between 3 and 140 characters.');
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(scheduledDate)) {
+    throw new Error('Meeting date must be formatted as YYYY-MM-DD.');
+  }
+  if (startTime.length < 2) {
+    throw new Error('Starting time is required.');
+  }
+  if (
+    !Number.isFinite(expectedDurationMinutes) ||
+    expectedDurationMinutes < 10 ||
+    expectedDurationMinutes > 480
+  ) {
+    throw new Error('Expected duration must be between 10 and 480 minutes.');
+  }
+
+  const userSnap = await getDoc(doc(db, 'users', currentUser.uid));
+  const userData = userSnap.exists()
+    ? (userSnap.data() as { displayName?: string; role?: string; status?: string })
+    : null;
+  if (!userData || userData.status !== 'approved') {
+    throw new Error('Your account must be approved before creating Connect meetings.');
+  }
+  const role = String(userData.role || 'member').trim().slice(0, 32);
+  if (!['chairperson', 'secretary', 'treasurer', 'assistant_treasurer', 'admin'].includes(role)) {
+    throw new Error(
+      'Only the Chairperson, Secretary, Treasurer, Assistant Treasurer, or Portal Admin can create Success Allies Connect meetings.'
+    );
+  }
+  const rawName = String(userData.displayName || currentUser.displayName || '').trim();
+  const safeName = rawName.length >= 2 ? rawName.slice(0, 80) : 'Success Allies Officer';
+
+  // Idempotent guard for auto-scheduled Monday links
+  const isAutoScheduledReq =
+    description.includes(AUTO_SCHEDULED_MEETING_MARKER) || /^Automated\s+/i.test(description);
+  if (isAutoScheduledReq) {
+    try {
+      const sameDateSnap = await getDocs(
+        query(collection(db, 'connectMeetings'), where('scheduledDate', '==', scheduledDate))
+      );
+      const existingActive = sameDateSnap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as ConnectMeetingRecord) }))
+        .find((d) => d.status !== 'ended' && d.status !== 'cancelled' && Boolean(d.joinUrl));
+      if (existingActive) {
+        return {
+          meeting: existingActive,
+          joinUrl: String(existingActive.joinUrl),
+        };
+      }
+    } catch {
+      // Proceed to create a fresh meeting document
+    }
+  }
+
+  const meetingId = generateSecureConnectMeetingId();
+  const joinUrl = buildCanonicalConnectJoinUrl(meetingId);
+  const nowIso = new Date().toISOString();
+
+  const meetingDoc: ConnectMeetingRecord = {
+    id: meetingId,
+    meetingId,
+    roomName: meetingId,
+    joinUrl,
+    title,
+    description,
+    agenda,
+    scheduledDate,
+    startTime,
+    expectedDurationMinutes,
+    status: 'scheduled',
+    admissionMode:
+      params.admissionMode === 'chairperson_approval'
+        ? 'chairperson_approval'
+        : 'approved_members',
+    allowMemberScreenShare: Boolean(params.allowMemberScreenShare),
+    secretaryCanRecord:
+      params.secretaryCanRecord === undefined ? true : Boolean(params.secretaryCanRecord),
+    allowedPresenterUids: [],
+    admittedUids: [currentUser.uid],
+    activeRecordingId: '',
+    recordingActive: false,
+    recordingCount: 0,
+    minutesGenerated: false,
+    linkedMinutesId: '',
+    createdByUid: currentUser.uid,
+    createdByName: safeName,
+    createdByRole: role as ConnectMeetingRecord['createdByRole'],
+    createdAtIso: nowIso,
+    startedAtIso: '',
+    endedAtIso: '',
+    endedByUid: '',
+    endedByName: '',
+  };
+
+  try {
+    const { id: _ignoredId, ...firestoreFields } = meetingDoc;
+    await setDoc(doc(db, 'connectMeetings', meetingId), {
+      ...firestoreFields,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'permission-denied') {
+      throw new Error(
+        `Could not create meeting (${meetingId}): permission denied by Firestore rules. Confirm your account (${currentUser.uid}) has a verified email, status "approved", role "${role}", and latest firestore.rules are deployed.`
+      );
+    }
+    throw err;
+  }
+
+  return { meeting: meetingDoc, joinUrl };
+}
+
 export async function createConnectMeetingApi(params: {
   title: string;
   description: string;
@@ -119,10 +263,41 @@ export async function createConnectMeetingApi(params: {
   allowMemberScreenShare: boolean;
   secretaryCanRecord: boolean;
 }): Promise<{ meeting: ConnectMeetingRecord; joinUrl: string }> {
-  return connectFetch<{ meeting: ConnectMeetingRecord; joinUrl: string }>(
-    '/api/connect/meetings',
-    { method: 'POST', body: params }
-  );
+  try {
+    return await connectFetch<{ meeting: ConnectMeetingRecord; joinUrl: string }>(
+      '/api/connect/meetings',
+      { method: 'POST', body: params }
+    );
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    const status = (err as { status?: number })?.status;
+    const isClientValidationOrRoleError =
+      status === 400 ||
+      /Only the Chairperson, Secretary, or Portal Admin/i.test(msg) ||
+      /Meeting title must be|Meeting date must be|Starting time is required|Expected duration/i.test(
+        msg
+      );
+    if (isClientValidationOrRoleError) {
+      throw err;
+    }
+
+    const shouldFallbackToFirestore =
+      err instanceof TypeError ||
+      /Failed to fetch|NetworkError|Load failed|unexpected response|Firestore commit failed \(403\)|PERMISSION_DENIED|Missing or insufficient permissions/i.test(
+        msg
+      ) ||
+      status === 403 ||
+      status === 500 ||
+      status === 502 ||
+      status === 503 ||
+      status === 504;
+
+    if (!shouldFallbackToFirestore) {
+      throw err;
+    }
+
+    return createConnectMeetingDirectFirestore(params);
+  }
 }
 
 export async function fetchLiveKitRoomTokenApi(meetingId: string): Promise<{

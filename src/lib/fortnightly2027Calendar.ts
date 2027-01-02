@@ -807,9 +807,14 @@ export function buildUpcomingAgendasCatalog(params: {
   governanceMeetings?: Array<
     Pick<MeetingRecord, 'id' | 'meetingNumber' | 'title' | 'date' | 'time' | 'agenda' | 'status'>
   >;
+  storedAgendaSlots?: Approved2027MeetingSlot[];
 }): UpcomingAgendaCatalogItem[] {
   const fromDate = (params.fromDateIso || '').slice(0, 10);
   const filterMode = params.sourceFilter || 'all';
+  const sourceSlots =
+    params.storedAgendaSlots && params.storedAgendaSlots.length > 0
+      ? params.storedAgendaSlots
+      : APPROVED_2027_MEETINGS;
   const sourceRank: Record<UpcomingAgendaCatalogItem['source'], number> = {
     connect_room: 0,
     governance_meeting: 1,
@@ -926,15 +931,20 @@ export function buildUpcomingAgendasCatalog(params: {
   }
 
   if (filterMode === 'all' || filterMode === 'roadmap') {
-    for (const slot of APPROVED_2027_MEETINGS) {
+    for (const slot of sourceSlots) {
       if (filterMode !== 'roadmap' && fromDate && slot.date < fromDate && !params.searchQuery?.trim()) {
-        // In 'all' mode, show future roadmap agendas; in 'roadmap' mode, always show all 33 agendas
+        // In 'all' mode, show future roadmap agendas; in 'roadmap' mode, always show all stored agendas
         continue;
       }
       upsertCatalogItem({
         key: `roadmap_${slot.meetingNumber}_${slot.date}`,
         source: 'stored_2027_roadmap',
-        sourceLabel: 'Stored 2027–2028 Agenda',
+        sourceLabel:
+          (slot as { isCustom?: boolean }).isCustom
+            ? 'Custom / Emergency Agenda'
+            : (slot as { isModified?: boolean }).isModified
+              ? 'Edited Stored Agenda'
+              : 'Stored 2027–2028 Agenda',
         meetingNumber: slot.meetingNumber,
         date: slot.date,
         startTimeEat: slot.startEatTime,

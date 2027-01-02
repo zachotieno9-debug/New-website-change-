@@ -12,28 +12,49 @@ export interface MemberVisibilityCandidate {
 export const EXCLUDED_DUPLICATE_MEMBER_REASON =
   'Excluded from group counts, payments, attendance, and meeting reminders (Secretary alias account).';
 
+export const EXCLUDED_ADMIN_DUPLICATE_REASON =
+  'Excluded from member lists, counts, payments, attendance, and meetings (Admin shares the Treasurer identity).';
+
 const NON_EXCLUDED_OFFICER_ROLES = new Set([
   'secretary',
   'treasurer',
   'assistant_treasurer',
   'chairperson',
-  'admin',
 ]);
 
 /**
- * Identifies duplicate / system-generated alias accounts (specifically the web-admin-generated
- * `zachotieno9 member` account belonging to the Secretary, or any account explicitly flagged with
- * `excludeFromGroupCounts: true`).
+ * Returns a human-readable explanation when an account is intentionally excluded
+ * from group member lists, counts, payments, meetings, and reminders.
+ */
+export function getExcludedMemberReason(candidate?: MemberVisibilityCandidate | null): string {
+  if (!candidate) return '';
+  const role = String(candidate.role || '').trim().toLowerCase();
+  if (role === 'admin') {
+    return EXCLUDED_ADMIN_DUPLICATE_REASON;
+  }
+  if (isExcludedDuplicateMemberAccount(candidate)) {
+    return EXCLUDED_DUPLICATE_MEMBER_REASON;
+  }
+  return '';
+}
+
+/**
+ * Identifies duplicate / system-generated alias accounts:
+ * 1. The `admin` role account (which shares the Treasurer's identity and must never
+ *    appear twice as a separate group member in lists, payments, or meetings).
+ * 2. The web-admin-generated `zachotieno9 member` account belonging to the Secretary.
+ * 3. Any account explicitly flagged with `excludeFromGroupCounts: true`.
  *
- * These accounts keep full login and personal dashboard access, but are excluded from:
+ * These accounts keep full login, RBAC permissions, and personal dashboard access,
+ * but are excluded from:
  * - Member counts and directories
  * - Paid / unpaid contribution trackers and reminders
  * - Meeting attendance, quorum, absent rosters, and minutes roll calls
  * - Meeting notices, 9:00 PM links, 9:10 PM bells, and SMS dispatches
- * - Disbursement batch allocations and Backup Treasurer candidate lists
+ * - Disbursement batch allocations, loan scoring, and Backup Treasurer candidate lists
  *
- * Officer-role accounts (`secretary`, `treasurer`, `assistant_treasurer`, `chairperson`, `admin`)
- * are never excluded automatically by name/email matching so the Secretary's real account stays active.
+ * Operational officer roles (`secretary`, `treasurer`, `assistant_treasurer`, `chairperson`)
+ * remain active and counted once.
  */
 export function isExcludedDuplicateMemberAccount(
   candidate?: MemberVisibilityCandidate | null
@@ -42,6 +63,7 @@ export function isExcludedDuplicateMemberAccount(
   if (candidate.excludeFromGroupCounts === true) return true;
 
   const role = String(candidate.role || '').trim().toLowerCase();
+  if (role === 'admin') return true;
   if (NON_EXCLUDED_OFFICER_ROLES.has(role)) return false;
 
   const rawName = String(candidate.displayName || '')

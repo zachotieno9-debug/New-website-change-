@@ -14,6 +14,7 @@ import {
   assessMemberLoanCapacity,
   computeLoanLivePosition,
   computeMemberFinancialSummary,
+  computeWeeklyContributionCoverage,
   getTodayNairobiIso,
   normalizeEffectiveGroupConfig,
   OFFICIAL_LOAN_ACTIVATION_DATE_ISO,
@@ -85,6 +86,11 @@ export interface MemberUssdProfileSummary {
   loanLimitInstructions: string;
   activeLoan: UssdActiveLoanSnapshot;
   asOfDateIso: string;
+  fullWeeksCovered?: number;
+  partialCarryKes?: number;
+  remainingForNextWeekKes?: number;
+  nextDueWeekDate?: string;
+  lastOnlineSyncedAtIso?: string;
 }
 
 export interface UssdTransactionLogRecord {
@@ -213,6 +219,14 @@ export function buildMemberUssdProfileSummary(params: {
     params.repayments,
     params.attendanceRecords || []
   );
+
+  const coverage = computeWeeklyContributionCoverage({
+    memberUid: params.member.uid,
+    contributions: params.contributions,
+    groupConfig: effectiveConfig,
+    transactions: params.transactions,
+    asOfDateIso: asOf,
+  });
 
   const assessment = assessMemberLoanCapacity({
     member: params.member,
@@ -362,6 +376,11 @@ export function buildMemberUssdProfileSummary(params: {
     loanLimitInstructions,
     activeLoan,
     asOfDateIso: asOf,
+    fullWeeksCovered: coverage.fullWeeksCovered,
+    partialCarryKes: coverage.partialCarryKes,
+    remainingForNextWeekKes: coverage.remainingForNextWeekKes,
+    nextDueWeekDate: coverage.nextDueWeekDate,
+    lastOnlineSyncedAtIso: new Date().toISOString(),
   };
 }
 

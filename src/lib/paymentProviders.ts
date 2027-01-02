@@ -24,6 +24,8 @@ export const STANDARD_PAYMENT_CATEGORIES: readonly StandardPaymentCategory[] = [
   'Late Penalty Fee',
   'Full Loan Repayment',
   'Partial Loan Repayment',
+  'Group Growth Fund',
+  'Other Approved Group Payment',
 ] as const;
 
 export const FIXED_INATTENDANCE_PENALTY_KES = 100;
@@ -190,6 +192,8 @@ export function mapStandardCategoryToLegacyCategory(
 ): PaymentCategory {
   if (category === 'Weekly Contribution') return 'contribution';
   if (category === 'Inattendance Penalty Fee' || category === 'Late Penalty Fee') return 'fine';
+  if (category === 'Group Growth Fund') return 'growth';
+  if (category === 'Other Approved Group Payment') return 'other';
   return 'loan_repayment';
 }
 
@@ -224,6 +228,12 @@ export function mapLegacyCategoryToStandardCategory(params: {
       return 'Full Loan Repayment';
     }
     return 'Partial Loan Repayment';
+  }
+  if (params.category === 'growth') {
+    return 'Group Growth Fund';
+  }
+  if (params.category === 'other') {
+    return 'Other Approved Group Payment';
   }
   return null;
 }

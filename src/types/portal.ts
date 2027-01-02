@@ -743,12 +743,13 @@ export const SCHEMA_LIMITS = {
   APOLOGY_REASON_MAX: 300,
 } as const;
 
-export type PaymentCategory = 'contribution' | 'fine' | 'loan_repayment' | 'other';
+export type PaymentCategory = 'contribution' | 'fine' | 'loan_repayment' | 'other' | 'growth';
 export type PaymentCategoryId =
   | 'WEEKLY_CONTRIBUTION'
   | 'MEETING_PENALTY'
   | 'LOAN_REPAYMENT'
-  | 'OTHER_GROUP_PAYMENT';
+  | 'OTHER_GROUP_PAYMENT'
+  | 'GROUP_GROWTH_FUND';
 export type PaymentProviderId = 'assisted_ussd_ally_member' | 'safaricom_daraja_stk';
 export type UssdSessionStatus =
   | 'not_started'
@@ -822,7 +823,9 @@ export type StandardPaymentCategory =
   | 'Inattendance Penalty Fee'
   | 'Late Penalty Fee'
   | 'Full Loan Repayment'
-  | 'Partial Loan Repayment';
+  | 'Partial Loan Repayment'
+  | 'Group Growth Fund'
+  | 'Other Approved Group Payment';
 
 export type StandardPaymentSource = 'website' | 'allymember_ussd';
 
@@ -1447,3 +1450,19 @@ export interface StoredAgendaRecord {
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
+
+export type PayoutPhoneConfirmationStatus = 'verified' | 'updated';
+
+export interface PayoutPhoneConfirmationRecord {
+  id?: string;
+  memberUid: string;
+  memberName: string;
+  memberCode: string;
+  status: PayoutPhoneConfirmationStatus;
+  confirmedPhone: string;
+  previousPhone: string;
+  note: string;
+  confirmedAtIso: string;
+  updatedAt?: Timestamp;
+}
+

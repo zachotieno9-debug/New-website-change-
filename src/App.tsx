@@ -7,6 +7,7 @@ import { LandingPage } from './components/LandingPage';
 import { OfflineBanner } from './components/PWAControls';
 import { clearNonStaticRuntimeStateOnLogout, usePWAInstall } from './hooks/usePWAInstall';
 import {
+  extractConnectMeetingIdFromHash,
   extractConnectMeetingIdFromSearch,
   extractMeetingIdFromPathname,
 } from './lib/connectHelpers';
@@ -90,7 +91,8 @@ function detectInitialPublicView(): PublicRoute {
   const path = window.location.pathname.toLowerCase();
   if (
     extractMeetingIdFromPathname(window.location.pathname) ||
-    extractConnectMeetingIdFromSearch(window.location.search)
+    extractConnectMeetingIdFromSearch(window.location.search) ||
+    extractConnectMeetingIdFromHash(window.location.hash)
   ) {
     return 'login';
   }
@@ -116,9 +118,29 @@ function PortalApp() {
     if (typeof window === 'undefined') return null;
     return (
       extractMeetingIdFromPathname(window.location.pathname) ||
-      extractConnectMeetingIdFromSearch(window.location.search)
+      extractConnectMeetingIdFromSearch(window.location.search) ||
+      extractConnectMeetingIdFromHash(window.location.hash)
     );
   });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncMeetingFromLocation = () => {
+      const nextId =
+        extractMeetingIdFromPathname(window.location.pathname) ||
+        extractConnectMeetingIdFromSearch(window.location.search) ||
+        extractConnectMeetingIdFromHash(window.location.hash);
+      if (nextId) {
+        setPendingConnectMeetingId(nextId);
+      }
+    };
+    window.addEventListener('hashchange', syncMeetingFromLocation);
+    window.addEventListener('popstate', syncMeetingFromLocation);
+    return () => {
+      window.removeEventListener('hashchange', syncMeetingFromLocation);
+      window.removeEventListener('popstate', syncMeetingFromLocation);
+    };
+  }, []);
 
   const [initialShareExtraction] = useState(() => extractShareTargetTextFromLocation());
   const [pendingSharedMpesaText, setPendingSharedMpesaText] = useState<string>(
@@ -479,7 +501,8 @@ function PortalApp() {
             if (typeof window !== 'undefined') {
               const hasMeetingPath = Boolean(extractMeetingIdFromPathname(window.location.pathname));
               const hasConnectQuery = Boolean(extractConnectMeetingIdFromSearch(window.location.search));
-              if (hasMeetingPath || hasConnectQuery) {
+              const hasConnectHash = Boolean(extractConnectMeetingIdFromHash(window.location.hash));
+              if (hasMeetingPath || hasConnectQuery || hasConnectHash) {
                 window.history.replaceState({}, '', '/');
               }
             }

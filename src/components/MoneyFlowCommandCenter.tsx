@@ -579,13 +579,13 @@ export function MoneyFlowCommandCenter({
               </div>
             </div>
             <div>
-              <div className="text-[#4B5E52] dark:text-[#9DB0A2]">M-Shwari Holding (Manual Record)</div>
+              <div className="text-[#4B5E52] dark:text-[#9DB0A2]">M-Shwari Storage (Synced)</div>
               <div className="font-mono-num text-base font-bold text-[#14231B] dark:text-[#EAF2EC] mt-0.5">
                 {formatKes(manualMshwariHoldingsKes)}
               </div>
             </div>
             <div>
-              <div className="text-[#4B5E52] dark:text-[#9DB0A2]">Manual Holding Variance</div>
+              <div className="text-[#4B5E52] dark:text-[#9DB0A2]">Storage vs Ledger Variance</div>
               <div
                 className={`font-mono-num text-base font-bold mt-0.5 ${
                   Math.abs(mshwariGapKes) < 1

@@ -116,6 +116,12 @@ export function resolvePaymentCategoryMetadata(category: PaymentCategory): {
         categoryName: 'Loan Repayment (Reducing Balance)',
         targetAccount: 'Group Loan Receivable & Growth Interest Ledger',
       };
+    case 'growth':
+      return {
+        categoryId: 'GROUP_GROWTH_FUND',
+        categoryName: 'Group Growth Fund (100% Growth)',
+        targetAccount: 'Group Growth Fund Ledger',
+      };
     case 'other':
     default:
       return {
@@ -915,6 +921,8 @@ export function evaluateAutoReconcilableSubmission(params: {
         Math.round(linkedRequest.amountKes) <= (params.groupConfig.latePenaltyKes || 50)
           ? 'penalty_late'
           : 'penalty_absence';
+    } else if (linkedRequest.category === 'growth') {
+      targetAllocation = 'group_growth';
     } else if (linkedRequest.category === 'other') {
       const notesStr = linkedRequest.notes || '';
       const explicitlyIndividual = /\[Target:\s*Individual Savings\]/i.test(notesStr);

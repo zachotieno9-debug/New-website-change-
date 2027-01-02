@@ -1395,7 +1395,10 @@ export interface WeeklyContributionStatus {
   paidThisWeek: boolean;
 }
 
-export function getWeekInfo(groupStartDate: string): {
+export function getWeekInfo(
+  groupStartDate: string,
+  asOfDateIso?: string
+): {
   weekNumber: number;
   weekStartIso: string;
 } {
@@ -1404,9 +1407,10 @@ export function getWeekInfo(groupStartDate: string): {
     !groupStartDate || groupStartDate === '2026-01-05'
       ? OFFICIAL_GROUP_START_DATE_ISO
       : groupStartDate;
-  const startMs = new Date(`${resolvedStart}T00:00:00`).getTime();
-  const todayMs = new Date(`${getTodayNairobiIso()}T00:00:00`).getTime();
-  if (Number.isNaN(startMs)) {
+  const startMs = new Date(`${resolvedStart}T00:00:00Z`).getTime();
+  const refIso = (asOfDateIso || getTodayNairobiIso()).slice(0, 10);
+  const todayMs = new Date(`${refIso}T00:00:00Z`).getTime();
+  if (Number.isNaN(startMs) || Number.isNaN(todayMs)) {
     return { weekNumber: 1, weekStartIso: resolvedStart || getTodayNairobiIso() };
   }
   if (todayMs < startMs) {
@@ -1453,6 +1457,141 @@ export function getUnlinkedContributionTransactions(
   });
 }
 
+export interface WeeklyContributionCoverage {
+  weekNumber: number;
+  weekStartIso: string;
+  weeklyTargetKes: number;
+  totalEligibleWeeklyKes: number;
+  fullWeeksCovered: number;
+  partialCarryKes: number;
+  remainingForNextWeekKes: number;
+  paidThroughWeekNumber: number;
+  paidThroughWeekDate: string;
+  nextDueWeekNumber: number;
+  nextDueWeekDate: string;
+  isPaidForCurrentWeek: boolean;
+  isPrepaidAhead: boolean;
+  prepaidWeeksAhead: number;
+  currentWeekRemainingKes: number;
+  shouldSuppressReminder: boolean;
+  coverageSummary: string;
+}
+
+function addDaysToIso(isoDate: string, days: number): string {
+  const d = new Date(`${isoDate.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return isoDate.slice(0, 10);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Computes weekly contribution coverage using cumulative posted weekly contributions
+ * plus standalone individual_savings deposits (strictly excluding standalone group_growth
+ * allocations so Growth Fund top-ups never count as prepaid weekly contribution weeks).
+ *
+ * Examples at KSh 200/week:
+ * - KSh 1,000 => 5 full weeks covered, KSh 0 partial carry, KSh 200 due on Week 6.
+ * - KSh 700   => 3 full weeks covered, KSh 100 carried into Week 4, KSh 100 remaining for Week 4.
+ */
+export function computeWeeklyContributionCoverage(params: {
+  memberUid: string;
+  contributions: ContributionRecord[];
+  groupConfig: GroupConfig;
+  transactions?: LedgerTransaction[];
+  asOfDateIso?: string;
+}): WeeklyContributionCoverage {
+  const effectiveConfig = normalizeEffectiveGroupConfig(params.groupConfig);
+  const startIso = effectiveConfig.groupStartDate.slice(0, 10);
+  const { weekNumber, weekStartIso } = getWeekInfo(startIso, params.asOfDateIso);
+  const weeklyTargetKes = Math.max(1, Number(effectiveConfig.weeklyContributionKes) || 200);
+
+  const postedContribs = (params.contributions || []).filter(
+    (c) => c.memberUid === params.memberUid && c.status === 'posted'
+  );
+  const standaloneDeposits = getUnlinkedContributionTransactions(
+    params.memberUid,
+    params.contributions || [],
+    params.transactions || []
+  ).filter(
+    // Strictly exclude pure Group Growth allocations from weekly contribution coverage
+    (tx) => tx.fundCategory !== 'group_growth' && tx.type !== 'contribution_growth'
+  );
+
+  let totalEligibleWeeklyKes = 0;
+  for (const c of postedContribs) {
+    totalEligibleWeeklyKes += Math.max(0, Number(c.totalAmountKes) || 0);
+  }
+  for (const tx of standaloneDeposits) {
+    totalEligibleWeeklyKes += Math.max(0, Number(tx.amountKes) || 0);
+  }
+  totalEligibleWeeklyKes = Math.round(totalEligibleWeeklyKes * 100) / 100;
+
+  const fullWeeksCovered = Math.floor(totalEligibleWeeklyKes / weeklyTargetKes + 1e-9);
+  const partialCarryKes = Math.round((totalEligibleWeeklyKes - fullWeeksCovered * weeklyTargetKes) * 100) / 100;
+  const remainingForNextWeekKes =
+    partialCarryKes > 0
+      ? Math.max(0, Math.round((weeklyTargetKes - partialCarryKes) * 100) / 100)
+      : weeklyTargetKes;
+
+  const paidThroughWeekNumber = fullWeeksCovered;
+  const paidThroughWeekDate =
+    fullWeeksCovered > 0 ? addDaysToIso(startIso, (fullWeeksCovered - 1) * 7) : '';
+  const nextDueWeekNumber = fullWeeksCovered + 1;
+  const nextDueWeekDate = addDaysToIso(startIso, fullWeeksCovered * 7);
+
+  const currentWeekIdx = Math.max(0, weekNumber);
+  const isPaidForCurrentWeek = currentWeekIdx > 0 && fullWeeksCovered >= currentWeekIdx;
+  const isPrepaidAhead =
+    currentWeekIdx <= 0
+      ? fullWeeksCovered >= 1
+      : fullWeeksCovered > currentWeekIdx || (fullWeeksCovered === currentWeekIdx && partialCarryKes > 0);
+  const prepaidWeeksAhead =
+    currentWeekIdx <= 0
+      ? fullWeeksCovered
+      : Math.max(0, fullWeeksCovered - currentWeekIdx);
+
+  let currentWeekRemainingKes = 0;
+  if (currentWeekIdx > 0 && !isPaidForCurrentWeek) {
+    const expectedToCurrentEnd = currentWeekIdx * weeklyTargetKes;
+    const rawShortfall = Math.max(0, expectedToCurrentEnd - totalEligibleWeeklyKes);
+    currentWeekRemainingKes =
+      fullWeeksCovered === currentWeekIdx - 1 && partialCarryKes > 0
+        ? remainingForNextWeekKes
+        : Math.round(rawShortfall * 100) / 100;
+  }
+
+  const shouldSuppressReminder = currentWeekIdx <= 0 ? fullWeeksCovered >= 1 : isPaidForCurrentWeek;
+
+  let coverageSummary = '';
+  if (fullWeeksCovered === 0 && partialCarryKes === 0) {
+    coverageSummary = `0 weeks covered — ${formatKes(weeklyTargetKes)} due starting ${nextDueWeekDate}.`;
+  } else if (partialCarryKes > 0) {
+    coverageSummary = `${fullWeeksCovered} full week${fullWeeksCovered === 1 ? '' : 's'} paid + ${formatKes(partialCarryKes)} carried into Week ${nextDueWeekNumber} (${formatKes(remainingForNextWeekKes)} remaining due ${nextDueWeekDate}).`;
+  } else {
+    coverageSummary = `${fullWeeksCovered} full week${fullWeeksCovered === 1 ? '' : 's'} paid (next due ${nextDueWeekDate}).`;
+  }
+
+  return {
+    weekNumber,
+    weekStartIso,
+    weeklyTargetKes,
+    totalEligibleWeeklyKes,
+    fullWeeksCovered,
+    partialCarryKes,
+    remainingForNextWeekKes,
+    paidThroughWeekNumber,
+    paidThroughWeekDate,
+    nextDueWeekNumber,
+    nextDueWeekDate,
+    isPaidForCurrentWeek,
+    isPrepaidAhead,
+    prepaidWeeksAhead,
+    currentWeekRemainingKes,
+    shouldSuppressReminder,
+    coverageSummary,
+  };
+}
+
 export function computeWeeklyContributionStatus(
   memberUid: string,
   contributions: ContributionRecord[],
@@ -1488,6 +1627,8 @@ export function computeWeeklyContributionStatus(
 
   const expectedToDateKes = weekNumber <= 0 ? 0 : weekNumber * weeklyTarget;
   const behindKes = Math.max(0, expectedToDateKes - totalPostedKes);
+  const fullWeeksCovered = Math.floor(totalPostedKes / weeklyTarget + 1e-9);
+  const coveredViaPrepayment = weekNumber > 0 && fullWeeksCovered >= weekNumber;
 
   return {
     weekNumber,
@@ -1496,7 +1637,7 @@ export function computeWeeklyContributionStatus(
     totalPostedKes,
     expectedToDateKes,
     behindKes,
-    paidThisWeek: paidThisWeekKes >= weeklyTarget,
+    paidThisWeek: paidThisWeekKes >= weeklyTarget || coveredViaPrepayment,
   };
 }
 
@@ -1507,6 +1648,12 @@ export interface MemberContributionComplianceSummary extends WeeklyContributionS
   aheadKes: number;
   compliancePercent: number;
   weeksFullyCovered: number;
+  partialCarryKes: number;
+  remainingForNextWeekKes: number;
+  nextDueWeekDate: string;
+  isPrepaidAhead: boolean;
+  prepaidWeeksAhead: number;
+  coverageSummary: string;
   postedCount: number;
   lastPaidDate: string;
   standing: 'ahead' | 'on_track' | 'due_this_week' | 'behind';
@@ -1527,6 +1674,12 @@ export function computeMemberContributionCompliance(
     effectiveConfig,
     transactions
   );
+  const coverage = computeWeeklyContributionCoverage({
+    memberUid,
+    contributions,
+    groupConfig: effectiveConfig,
+    transactions,
+  });
   const posted = contributions
     .filter((c) => c.memberUid === memberUid && c.status === 'posted')
     .sort((a, b) => (b.weekDate || '').localeCompare(a.weekDate || ''));
@@ -1548,11 +1701,19 @@ export function computeMemberContributionCompliance(
     if (tx.transactionDate && tx.transactionDate > latestDate) latestDate = tx.transactionDate;
   }
 
-  const thisWeekRemainingKes = Math.max(0, weeklyTargetKes - weeklyStatus.paidThisWeekKes);
-  const thisWeekProgressPercent = Math.min(
-    100,
-    Math.round((weeklyStatus.paidThisWeekKes / weeklyTargetKes) * 100)
-  );
+  const thisWeekRemainingKes = weeklyStatus.paidThisWeek
+    ? 0
+    : coverage.currentWeekRemainingKes > 0
+      ? coverage.currentWeekRemainingKes
+      : Math.max(0, weeklyTargetKes - weeklyStatus.paidThisWeekKes);
+  const thisWeekProgressPercent = weeklyStatus.paidThisWeek
+    ? 100
+    : Math.min(
+        100,
+        Math.round(
+          ((weeklyTargetKes - thisWeekRemainingKes) / weeklyTargetKes) * 100
+        )
+      );
   const aheadKes = Math.max(0, weeklyStatus.totalPostedKes - weeklyStatus.expectedToDateKes);
   const isPreLaunch = weeklyStatus.weekNumber <= 0;
   const compliancePercent = isPreLaunch
@@ -1563,7 +1724,7 @@ export function computeMemberContributionCompliance(
           (weeklyStatus.totalPostedKes / Math.max(1, weeklyStatus.expectedToDateKes)) * 100
         )
       );
-  const weeksFullyCovered = Math.floor(weeklyStatus.totalPostedKes / weeklyTargetKes);
+  const weeksFullyCovered = coverage.fullWeeksCovered;
 
   let standing: MemberContributionComplianceSummary['standing'] = 'on_track';
   let standingLabel = isPreLaunch
@@ -1572,19 +1733,29 @@ export function computeMemberContributionCompliance(
   if (isPreLaunch) {
     if (aheadKes > 0) {
       standing = 'ahead';
-      standingLabel = `Ahead by ${formatKes(aheadKes)} (Starts ${weeklyStatus.weekStartIso})`;
+      standingLabel =
+        coverage.partialCarryKes > 0
+          ? `${coverage.fullWeeksCovered} wk paid + ${formatKes(coverage.partialCarryKes)} carry`
+          : `Ahead: ${coverage.fullWeeksCovered} wk paid (Next ${coverage.nextDueWeekDate})`;
     }
   } else if (weeklyStatus.behindKes > 0) {
     if (!weeklyStatus.paidThisWeek && weeklyStatus.behindKes <= thisWeekRemainingKes) {
       standing = 'due_this_week';
-      standingLabel = `Week ${weeklyStatus.weekNumber} Due (${formatKes(thisWeekRemainingKes)} remaining)`;
+      standingLabel =
+        coverage.partialCarryKes > 0
+          ? `Week ${weeklyStatus.weekNumber} Due (${formatKes(thisWeekRemainingKes)} left after ${formatKes(coverage.partialCarryKes)} carry)`
+          : `Week ${weeklyStatus.weekNumber} Due (${formatKes(thisWeekRemainingKes)} remaining)`;
+
     } else {
       standing = 'behind';
       standingLabel = `Behind Target by ${formatKes(weeklyStatus.behindKes)}`;
     }
   } else if (aheadKes > 0) {
     standing = 'ahead';
-    standingLabel = `Ahead by ${formatKes(aheadKes)}`;
+    standingLabel =
+      coverage.partialCarryKes > 0
+        ? `Ahead: ${coverage.fullWeeksCovered} wk paid + ${formatKes(coverage.partialCarryKes)} carry`
+        : `Ahead: ${coverage.fullWeeksCovered} wk paid (Next ${coverage.nextDueWeekDate})`;
   }
 
   return {
@@ -1595,6 +1766,12 @@ export function computeMemberContributionCompliance(
     aheadKes,
     compliancePercent,
     weeksFullyCovered,
+    partialCarryKes: coverage.partialCarryKes,
+    remainingForNextWeekKes: coverage.remainingForNextWeekKes,
+    nextDueWeekDate: coverage.nextDueWeekDate,
+    isPrepaidAhead: coverage.isPrepaidAhead,
+    prepaidWeeksAhead: coverage.prepaidWeeksAhead,
+    coverageSummary: coverage.coverageSummary,
     postedCount: Math.max(posted.length, uniqueDepositKeys.size),
     lastPaidDate: latestDate,
     standing,

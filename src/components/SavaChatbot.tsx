@@ -782,6 +782,7 @@ export function SavaChatbot({
   const [checkInBusyId, setCheckInBusyId] = useState<string | null>(null);
   const [histBusy, setHistBusy] = useState(false);
   const [actionNotice, setActionNotice] = useState('');
+  const [voiceStandaloneUrl, setVoiceStandaloneUrl] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [payNowMs, setPayNowMs] = useState(() => Date.now());
   const [guideCustomAmountByMsgId, setGuideCustomAmountByMsgId] = useState<Record<string, string>>({});
@@ -864,6 +865,9 @@ export function SavaChatbot({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const speechRecRef = useRef<BrowserSpeechRecognition | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordingStreamRef = useRef<MediaStream | null>(null);
+  const mediaChunksRef = useRef<Blob[]>([]);
 
   useEffect(() => {
     return () => {
@@ -874,6 +878,24 @@ export function SavaChatbot({
           // ignore
         }
         speechRecRef.current = null;
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+        mediaRecorderRef.current = null;
+      }
+      if (recordingStreamRef.current) {
+        recordingStreamRef.current.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {
+            // ignore
+          }
+        });
+        recordingStreamRef.current = null;
       }
     };
   }, []);
@@ -1219,6 +1241,19 @@ export function SavaChatbot({
   };
 
   const handleToggleVoiceInput = async () => {
+    setVoiceStandaloneUrl(null);
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+      setActionNotice('Transcribing voice message...');
+      setIsListening(false);
+      return;
+    }
+
     if (isListening && speechRecRef.current) {
       try {
         speechRecRef.current.stop();
@@ -1234,48 +1269,277 @@ export function SavaChatbot({
       return;
     }
 
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
+      setActionNotice(
+        'Voice input requires HTTPS. Open the secure https:// link of the Success Allies portal and try the microphone again.'
+      );
+      return;
+    }
+
     const win = window as unknown as {
       SpeechRecognition?: new () => BrowserSpeechRecognition;
       webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
     };
     const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
-    if (!SpeechRec) {
-      setActionNotice(
-        'Voice input is not supported in this browser. Try Chrome or Samsung Internet, or type/upload a photo instead.'
-      );
-      return;
-    }
 
-    // Prime microphone permission explicitly so mobile browsers show the mic prompt reliably
-    if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
+    const isEmbeddedPreviewOrBlockedPolicy = (): boolean => {
       try {
-        const probeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        probeStream.getTracks().forEach((t) => {
+        const docAny = document as unknown as {
+          permissionsPolicy?: { allowsFeature?: (f: string) => boolean };
+          featurePolicy?: { allowsFeature?: (f: string) => boolean };
+        };
+        const policyAllows =
+          docAny.permissionsPolicy?.allowsFeature?.('microphone') ??
+          docAny.featurePolicy?.allowsFeature?.('microphone');
+        if (policyAllows === false) return true;
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    };
+
+    const resolveStandalonePortalUrl = (): string => {
+      if (typeof window !== 'undefined' && window.location?.origin?.includes('aistudio')) {
+        return 'https://success-allies-2026-za.web.app/';
+      }
+      if (
+        typeof window !== 'undefined' &&
+        window.location?.href &&
+        window.location.href.startsWith('https://')
+      ) {
+        return window.location.href;
+      }
+      return 'https://success-allies-2026-za.web.app/';
+    };
+
+    const stopRecordingStream = (stream?: MediaStream | null) => {
+      if (!stream) return;
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
+    };
+
+    const blobToBase64 = (blob: Blob): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const res = typeof reader.result === 'string' ? reader.result : '';
+          const commaIdx = res.indexOf(',');
+          resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+        };
+        reader.onerror = () => reject(new Error('Could not read audio clip.'));
+        reader.readAsDataURL(blob);
+      });
+
+    const transcribeAudioBlob = async (blob: Blob) => {
+      setActionNotice('Transcribing voice message...');
+      try {
+        const audioBase64 = await blobToBase64(blob);
+        const mimeType = blob.type || 'audio/webm';
+        const connectApiBase = (
+          typeof import.meta !== 'undefined' &&
+          typeof import.meta.env?.VITE_CONNECT_API_BASE === 'string' &&
+          import.meta.env.VITE_CONNECT_API_BASE.trim()
+            ? import.meta.env.VITE_CONNECT_API_BASE
+            : 'https://success-allies-portal-8.onrender.com'
+        ).replace(/\/+$/, '');
+        const candidateEndpoints = [
+          '/api/sava/transcribe',
+          ...(connectApiBase ? [`${connectApiBase}/api/sava/transcribe`] : []),
+        ];
+
+        let transcript = '';
+        let serverError = '';
+        for (const endpoint of candidateEndpoints) {
           try {
-            t.stop();
+            const resp = await fetch(endpoint, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ audioBase64, mimeType }),
+            });
+            const ctype = resp.headers.get('content-type') || '';
+            if (!ctype.includes('application/json')) continue;
+            const payload = (await resp.json()) as { text?: string; error?: string };
+            if (resp.ok && typeof payload.text === 'string') {
+              transcript = payload.text.trim();
+              break;
+            }
+            if (payload.error) {
+              serverError = payload.error;
+            }
+          } catch {
+            // try next endpoint
+          }
+        }
+
+        if (transcript) {
+          setInput((prev) => (prev.trim() ? `${prev.trim()} ${transcript}` : transcript));
+          setActionNotice('');
+        } else {
+          setActionNotice(
+            serverError ||
+              'No speech detected or voice transcription service is unavailable right now. Please try again or type your message.'
+          );
+        }
+      } catch {
+        setActionNotice('Unable to process recorded audio. Please type your message instead.');
+      }
+    };
+
+    const startMediaRecorderCapture = async (existingStream?: MediaStream | null) => {
+      if (typeof MediaRecorder === 'undefined') {
+        stopRecordingStream(existingStream);
+        setActionNotice(
+          'Voice recording is not supported in this browser. Open the portal in Google Chrome or type your message.'
+        );
+        return;
+      }
+
+      let activeStream = existingStream || null;
+      if (!activeStream) {
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+          setActionNotice('Microphone access is unavailable in this browser.');
+          return;
+        }
+        try {
+          activeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch {
+          setActionNotice(
+            'Unable to open microphone for recording. Check browser Microphone permissions and try again.'
+          );
+          return;
+        }
+      }
+
+      recordingStreamRef.current = activeStream;
+      mediaChunksRef.current = [];
+
+      const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+      const supportedType = preferredTypes.find((t) => {
+        try {
+          return typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(t);
+        } catch {
+          return false;
+        }
+      });
+
+      const recorder = supportedType
+        ? new MediaRecorder(activeStream, { mimeType: supportedType })
+        : new MediaRecorder(activeStream);
+      mediaRecorderRef.current = recorder;
+
+      let autoStopTimer: number | null = null;
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          mediaChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        if (autoStopTimer !== null) {
+          window.clearTimeout(autoStopTimer);
+          autoStopTimer = null;
+        }
+        mediaRecorderRef.current = null;
+        stopRecordingStream(recordingStreamRef.current);
+        recordingStreamRef.current = null;
+        setIsListening(false);
+        const chunks = mediaChunksRef.current;
+        mediaChunksRef.current = [];
+        if (chunks.length > 0) {
+          const blob = new Blob(chunks, { type: recorder.mimeType || supportedType || 'audio/webm' });
+          void transcribeAudioBlob(blob);
+        } else {
+          setActionNotice('No audio was captured. Tap the mic icon and speak close to your phone.');
+        }
+      };
+
+      recorder.onerror = () => {
+        if (autoStopTimer !== null) {
+          window.clearTimeout(autoStopTimer);
+          autoStopTimer = null;
+        }
+        mediaRecorderRef.current = null;
+        stopRecordingStream(recordingStreamRef.current);
+        recordingStreamRef.current = null;
+        setIsListening(false);
+        setActionNotice('Microphone recording stopped unexpectedly. Tap the mic icon to retry.');
+      };
+
+      setIsListening(true);
+      setActionNotice('Recording voice... speak clearly, then tap the red mic icon to transcribe.');
+      recorder.start(250);
+      autoStopTimer = window.setTimeout(() => {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+          try {
+            mediaRecorderRef.current.stop();
           } catch {
             // ignore
           }
-        });
+        }
+      }, 45_000);
+    };
+
+    // Call getUserMedia IMMEDIATELY within the user's click gesture (no async permissions.query before it!)
+    // so Chrome Android and Samsung Internet always present the native "Allow microphone?" dialog.
+    let acquiredMicStream: MediaStream | null = null;
+    if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
+      try {
+        acquiredMicStream = await navigator.mediaDevices.getUserMedia({ audio: true });
       } catch (permErr) {
         const errName = (permErr as { name?: string })?.name || '';
+        const errMsg = String((permErr as { message?: string })?.message || '').toLowerCase();
         setIsListening(false);
-        if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
-          setActionNotice(
-            'Microphone access is blocked. Allow Microphone permission for this site in your browser settings, then tap the mic icon again.'
-          );
-        } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
-          setActionNotice('No microphone detected on this device. Please type your message instead.');
-        } else {
-          setActionNotice(
-            'Could not access the microphone right now. Close any other app using the mic and try again.'
-          );
+        if (
+          errName === 'NotAllowedError' ||
+          errName === 'PermissionDeniedError' ||
+          errMsg.includes('permission') ||
+          errMsg.includes('denied')
+        ) {
+          if (isEmbeddedPreviewOrBlockedPolicy()) {
+            setVoiceStandaloneUrl(resolveStandalonePortalUrl());
+            setActionNotice(
+              'Microphone prompt is blocked inside this embedded preview window. Tap "Open Portal in Chrome" below so your browser can ask for microphone permission.'
+            );
+          } else {
+            setActionNotice(
+              'Microphone permission is blocked on this browser. Tap the tune/lock icon next to the website URL → Permissions → Microphone → Allow, and ensure Chrome has Microphone permission in Android Settings.'
+            );
+          }
+          return;
         }
-        return;
+        if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+          setActionNotice('No microphone detected on this device. Please type your message instead.');
+          return;
+        }
+        // For NotReadableError / AbortError without SpeechRec, cannot proceed cleanly
+        if (!SpeechRec) {
+          setActionNotice('Microphone is busy in another app. Close other calls/recorders and try again.');
+          return;
+        }
       }
     }
 
-    const startRecognition = (langCode: string, allowFallback: boolean) => {
+    if (!SpeechRec) {
+      await startMediaRecorderCapture(acquiredMicStream);
+      return;
+    }
+
+    // Release probe stream briefly before browser SpeechRecognition claims the mic;
+    // keep knowledge that mic permission IS granted so if SpeechRecognition throws
+    // not-allowed/service-not-allowed we fall back cleanly to MediaRecorder transcription.
+    const micGrantedViaMediaDevices = Boolean(acquiredMicStream);
+    if (acquiredMicStream) {
+      stopRecordingStream(acquiredMicStream);
+      acquiredMicStream = null;
+      await new Promise((resolve) => window.setTimeout(resolve, 140));
+    }
+
+    const startRecognition = (langCode: string, allowFallback: boolean, retriedService = false) => {
       try {
         if (speechRecRef.current) {
           try {
@@ -1321,7 +1585,12 @@ export function SavaChatbot({
         rec.onerror = (event) => {
           const code = String(event?.error || '');
           if (code === 'language-not-supported' && allowFallback) {
-            startRecognition('en-US', false);
+            startRecognition('en-US', false, retriedService);
+            return;
+          }
+          if ((code === 'not-allowed' || code === 'service-not-allowed') && !retriedService) {
+            speechRecRef.current = null;
+            window.setTimeout(() => startRecognition('en-US', false, true), 220);
             return;
           }
           speechRecRef.current = null;
@@ -1329,9 +1598,26 @@ export function SavaChatbot({
           if (code === 'aborted') {
             return;
           }
-          if (code === 'not-allowed' || code === 'service-not-allowed') {
+          if (
+            micGrantedViaMediaDevices &&
+            (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture')
+          ) {
+            void startMediaRecorderCapture(null);
+            return;
+          }
+          if (code === 'service-not-allowed') {
+            if (isEmbeddedPreviewOrBlockedPolicy()) {
+              setVoiceStandaloneUrl(resolveStandalonePortalUrl());
+            }
             setActionNotice(
-              'Microphone permission was denied by the browser. Allow microphone access in site settings and try again.'
+              'Speech transcription service is blocked by this browser or WebView (even if mic is allowed). Open the portal directly in Google Chrome and allow microphone access.'
+            );
+          } else if (code === 'not-allowed') {
+            if (isEmbeddedPreviewOrBlockedPolicy()) {
+              setVoiceStandaloneUrl(resolveStandalonePortalUrl());
+            }
+            setActionNotice(
+              'Microphone permission was denied by the browser speech engine. Open the site directly in Chrome (not an in-app preview), tap the lock icon → Microphone → Allow, and reload.'
             );
           } else if (code === 'audio-capture') {
             setActionNotice(
@@ -1362,11 +1648,15 @@ export function SavaChatbot({
         rec.start();
       } catch {
         if (allowFallback) {
-          startRecognition('en-US', false);
+          startRecognition('en-US', false, retriedService);
           return;
         }
         speechRecRef.current = null;
         setIsListening(false);
+        if (micGrantedViaMediaDevices) {
+          void startMediaRecorderCapture(null);
+          return;
+        }
         setActionNotice('Unable to start microphone voice input right now. Please try again.');
       }
     };
@@ -1472,57 +1762,13 @@ export function SavaChatbot({
           ? 'penalty_income'
           : draft.category === 'loan_repayment'
             ? 'loan_repayment'
-            : 'individual_savings';
+            : draft.category === 'growth'
+              ? 'group_growth'
+              : 'individual_savings';
 
     const triggeredAtMs = draft.triggeredAtMs || Date.now();
     const createdIso = new Date(triggeredAtMs).toISOString();
-    const allyUri = buildAllyMemberPayUri({
-      requestId: preRequestId,
-      category: draft.category,
-      targetFund: resolvedTargetFund,
-      amountKes: amountNum,
-      simSlot: draft.simSlot,
-      treasurerPhone: draft.treasurerPhone,
-      treasurerName: draft.treasurerName,
-      memberUid: userAccount.uid,
-      memberCode: userAccount.memberCode,
-      memberName: userAccount.displayName,
-      mode: 'background',
-      createdAtIso: createdIso,
-    });
-
-    // Trigger AllyMember *334# synchronously inside the user gesture BEFORE awaiting Firestore
-    markExternalAppLaunchWindow(600_000);
-    if (!options?.skipBrowserLaunch) {
-      launchAllyMemberApp(allyUri);
-    }
-
-    const applyTriggeredState = () => {
-      setPayNowMs(triggeredAtMs);
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === msgId && m.paymentDraft
-            ? {
-                ...m,
-                paymentDraft: {
-                  ...m.paymentDraft,
-                  triggered: true,
-                  requestId: preRequestId,
-                  triggeredAtMs,
-                },
-              }
-            : m
-        )
-      );
-    };
-
-    // Defer unmounting the clicked <a href="allymember://..."> so Android Chrome
-    // completes custom-scheme Intent launch reliably without aborting navigation.
-    if (options?.skipBrowserLaunch) {
-      window.setTimeout(applyTriggeredState, 250);
-    } else {
-      applyTriggeredState();
-    }
+    setActionNotice('Saving payment request to Firestore before launching AllyMember (*334#)...');
 
     try {
       const { requestId } = await createPaymentRequest({
@@ -1543,6 +1789,22 @@ export function SavaChatbot({
         customRequestId: preRequestId,
       });
 
+      const confirmedAllyUri = buildAllyMemberPayUri({
+        requestId,
+        category: draft.category,
+        targetFund: resolvedTargetFund,
+        amountKes: amountNum,
+        simSlot: draft.simSlot,
+        treasurerPhone: draft.treasurerPhone,
+        treasurerName: draft.treasurerName,
+        memberUid: userAccount.uid,
+        memberCode: userAccount.memberCode,
+        memberName: userAccount.displayName,
+        mode: 'background',
+        createdAtIso: createdIso,
+      });
+
+      setPayNowMs(triggeredAtMs);
       setMessages((prev) =>
         prev.map((m) =>
           m.id === msgId && m.paymentDraft
@@ -1560,14 +1822,31 @@ export function SavaChatbot({
       );
 
       setActionNotice(
-        `AllyMember *334# triggered for ${formatKes(amountNum)} to ${draft.treasurerName} (${draft.treasurerPhone}). Enter your M-Pesa PIN when Safaricom prompts. Allies Treasurer will auto-post once received.`
+        `Saved in Firestore (${requestId}). Launching AllyMember *334# for ${formatKes(amountNum)} to ${draft.treasurerName} (${draft.treasurerPhone}). Enter your M-Pesa PIN when Safaricom prompts.`
       );
+      if (!options?.skipBrowserLaunch) {
+        markExternalAppLaunchWindow(600_000);
+        launchAllyMemberApp(confirmedAllyUri);
+      }
       return requestId;
     } catch (err) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId && m.paymentDraft
+            ? {
+                ...m,
+                paymentDraft: {
+                  ...m.paymentDraft,
+                  triggered: false,
+                },
+              }
+            : m
+        )
+      );
       setActionNotice(
         err instanceof Error ? err.message : 'Unable to save payment request.'
       );
-      return preRequestId;
+      return '';
     } finally {
       setPayCardBusyId(null);
     }
@@ -1821,7 +2100,9 @@ export function SavaChatbot({
             ? 'penalty_income'
             : params.category === 'loan_repayment'
               ? 'loan_repayment'
-              : 'individual_savings';
+              : params.category === 'growth'
+                ? 'group_growth'
+                : 'individual_savings';
       const nowTs = Date.now();
       const createdIso = new Date(nowTs).toISOString();
       const simSlot: PaymentSimSlot = params.simSlot ?? 0;
@@ -2098,32 +2379,19 @@ export function SavaChatbot({
               ? 'penalty_income'
               : paymentDraft.category === 'loan_repayment'
                 ? 'loan_repayment'
-                : 'individual_savings';
+                : paymentDraft.category === 'growth'
+                  ? 'group_growth'
+                  : 'individual_savings';
         const nowTs = Date.now();
         const createdIso = new Date(nowTs).toISOString();
-        const immediateAllyUri = buildAllyMemberPayUri({
-          requestId: preReqId,
-          category: paymentDraft.category,
-          targetFund: resolvedTargetFund,
-          amountKes: paymentDraft.amountKes,
-          simSlot: paymentDraft.simSlot,
-          treasurerPhone: paymentDraft.treasurerPhone,
-          treasurerName: paymentDraft.treasurerName,
-          memberUid: userAccount.uid,
-          memberCode: userAccount.memberCode,
-          memberName: userAccount.displayName,
-          mode: 'background',
-          createdAtIso: createdIso,
-        });
-        markExternalAppLaunchWindow(600_000);
-        launchAllyMemberApp(immediateAllyUri);
         setPayNowMs(nowTs);
         preTriggeredDraft = {
           ...paymentDraft,
           requestId: preReqId,
-          triggered: true,
+          triggered: false,
           triggeredAtMs: nowTs,
         };
+        setActionNotice('Saving payment request to Firestore before launching AllyMember (*334#)...');
         immediateCreatePromise = createPaymentRequest({
           actor: userAccount,
           category: paymentDraft.category,
@@ -2140,6 +2408,9 @@ export function SavaChatbot({
           requestCreatedAtIso: createdIso,
           existingRequests: myRequests,
           customRequestId: preReqId,
+        });
+        immediateCreatePromise.catch(() => {
+          // Handled explicitly after message assembly below
         });
       }
     }
@@ -2523,15 +2794,45 @@ ${roleContextParts.join('\n')}`;
     if (immediateCreatePromise && preTriggeredDraft) {
       try {
         const res = await immediateCreatePromise;
+        const confirmedTargetFund =
+          preTriggeredDraft.category === 'contribution'
+            ? '25_75_split'
+            : preTriggeredDraft.category === 'fine'
+              ? 'penalty_income'
+              : preTriggeredDraft.category === 'loan_repayment'
+                ? 'loan_repayment'
+                : preTriggeredDraft.category === 'growth'
+                  ? 'group_growth'
+                  : 'individual_savings';
+        const confirmedAllyUri = buildAllyMemberPayUri({
+          requestId: res.requestId,
+          category: preTriggeredDraft.category,
+          targetFund: confirmedTargetFund,
+          amountKes: preTriggeredDraft.amountKes,
+          simSlot: preTriggeredDraft.simSlot,
+          treasurerPhone: preTriggeredDraft.treasurerPhone,
+          treasurerName: preTriggeredDraft.treasurerName,
+          memberUid: userAccount.uid,
+          memberCode: userAccount.memberCode,
+          memberName: userAccount.displayName,
+          mode: 'background',
+          createdAtIso: new Date(preTriggeredDraft.triggeredAtMs || Date.now()).toISOString(),
+        });
         preTriggeredDraft = {
           ...preTriggeredDraft,
           requestId: res.requestId,
           triggered: true,
         };
         setActionNotice(
-          `AllyMember *334# triggered for ${formatKes(preTriggeredDraft.amountKes)} to ${preTriggeredDraft.treasurerName} (${preTriggeredDraft.treasurerPhone}). Enter your M-Pesa PIN when Safaricom prompts.`
+          `Saved in Firestore (${res.requestId}). Launching AllyMember *334# for ${formatKes(preTriggeredDraft.amountKes)} to ${preTriggeredDraft.treasurerName} (${preTriggeredDraft.treasurerPhone}). Enter your M-Pesa PIN when Safaricom prompts.`
         );
+        markExternalAppLaunchWindow(600_000);
+        launchAllyMemberApp(confirmedAllyUri);
       } catch (err) {
+        preTriggeredDraft = {
+          ...preTriggeredDraft,
+          triggered: false,
+        };
         setActionNotice(err instanceof Error ? err.message : 'Unable to save payment request.');
       }
     }
@@ -4221,33 +4522,20 @@ ${roleContextParts.join('\n')}`;
                               ? 'penalty_income'
                               : category === 'loan_repayment'
                                 ? 'loan_repayment'
-                                : 'individual_savings';
+                                : category === 'growth'
+                                  ? 'group_growth'
+                                  : 'individual_savings';
                         const nowTs = Date.now();
                         const createdIso = new Date(nowTs).toISOString();
-                        const allyUri = buildAllyMemberPayUri({
-                          requestId: preReqId,
-                          category,
-                          targetFund: resolvedTargetFund,
-                          amountKes: Math.round(amountKes),
-                          simSlot: 0,
-                          treasurerPhone: officialTreasurerPhone,
-                          treasurerName: officialTreasurerName,
-                          memberUid: userAccount.uid,
-                          memberCode: userAccount.memberCode,
-                          memberName: userAccount.displayName,
-                          mode: 'background',
-                          createdAtIso: createdIso,
-                        });
-                        markExternalAppLaunchWindow(600_000);
-                        launchAllyMemberApp(allyUri);
                         setPayNowMs(nowTs);
                         const cardId = `pay_g_${nowTs}`;
+                        setActionNotice('Saving payment request to Firestore before launching AllyMember (*334#)...');
                         setMessages((prev) => [
                           ...prev,
                           {
                             id: cardId,
                             role: 'assistant',
-                            text: `Triggered AllyMember (*334#) for ${formatKes(Math.round(amountKes))} (${category.replace(/_/g, ' ')}) to ${officialTreasurerName} (${officialTreasurerPhone}). The translucent payment screen will run automatically — just enter your M-Pesa PIN when Safaricom prompts.`,
+                            text: `Saving your ${formatKes(Math.round(amountKes))} (${category.replace(/_/g, ' ')}) payment request to Firestore before launching AllyMember (*334#) to ${officialTreasurerName} (${officialTreasurerPhone}).`,
                             timestamp: nowTimeLabel(),
                             status: 'answered',
                             citedSources: ['AllyMember *334# Bridge', 'Live Payment Requests'],
@@ -4258,7 +4546,7 @@ ${roleContextParts.join('\n')}`;
                               treasurerName: officialTreasurerName,
                               treasurerPhone: officialTreasurerPhone,
                               notes,
-                              triggered: true,
+                              triggered: false,
                               requestId: preReqId,
                               triggeredAtMs: nowTs,
                             },
@@ -4282,16 +4570,51 @@ ${roleContextParts.join('\n')}`;
                           customRequestId: preReqId,
                         })
                           .then(({ requestId }) => {
+                            const confirmedUri = buildAllyMemberPayUri({
+                              requestId,
+                              category,
+                              targetFund: resolvedTargetFund,
+                              amountKes: Math.round(amountKes),
+                              simSlot: 0,
+                              treasurerPhone: officialTreasurerPhone,
+                              treasurerName: officialTreasurerName,
+                              memberUid: userAccount.uid,
+                              memberCode: userAccount.memberCode,
+                              memberName: userAccount.displayName,
+                              mode: 'background',
+                              createdAtIso: createdIso,
+                            });
                             setMessages((prev) =>
                               prev.map((m) =>
                                 m.id === cardId && m.paymentDraft
-                                  ? { ...m, paymentDraft: { ...m.paymentDraft, requestId, triggered: true } }
+                                  ? {
+                                      ...m,
+                                      text: `Saved in Firestore (${requestId}). Launching AllyMember (*334#) for ${formatKes(Math.round(amountKes))} (${category.replace(/_/g, ' ')}) to ${officialTreasurerName} (${officialTreasurerPhone}). Enter your M-Pesa PIN when Safaricom prompts.`,
+                                      paymentDraft: { ...m.paymentDraft, requestId, triggered: true },
+                                    }
                                   : m
                               )
                             );
+                            setActionNotice(
+                              `Saved in Firestore (${requestId}). Launching AllyMember *334# for ${formatKes(Math.round(amountKes))}.`
+                            );
+                            markExternalAppLaunchWindow(600_000);
+                            launchAllyMemberApp(confirmedUri);
                           })
                           .catch((err) => {
-                            setActionNotice(err instanceof Error ? err.message : 'Unable to save payment request.');
+                            const errMsg = err instanceof Error ? err.message : 'Unable to save payment request.';
+                            setActionNotice(errMsg);
+                            setMessages((prev) =>
+                              prev.map((m) =>
+                                m.id === cardId && m.paymentDraft
+                                  ? {
+                                      ...m,
+                                      text: `Could not start AllyMember because the request was not saved: ${errMsg}`,
+                                      paymentDraft: { ...m.paymentDraft, triggered: false },
+                                    }
+                                  : m
+                              )
+                            );
                           });
                       };
 
@@ -4319,6 +4642,13 @@ ${roleContextParts.join('\n')}`;
                                 className="px-3 py-1.5 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] font-semibold text-[11px] cursor-pointer"
                               >
                                 Loan Repayment
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => resolveAndSend('Growth Fund')}
+                                className="px-3 py-1.5 rounded-lg border border-emerald-500/60 bg-emerald-50 dark:bg-emerald-950/30 text-[#0E6B38] dark:text-[#6EE7A0] font-semibold text-[11px] cursor-pointer"
+                              >
+                                Growth Fund (100% Growth)
                               </button>
                               <button
                                 type="button"
@@ -4431,6 +4761,7 @@ ${roleContextParts.join('\n')}`;
 
                           {(guide.step === 'weekly_custom_amount' ||
                             guide.step === 'custom_loan_amount' ||
+                            guide.step === 'custom_growth_amount' ||
                             guide.step === 'custom_other_amount') && (
                             <div className="flex flex-wrap items-center gap-2">
                               <input
@@ -4455,15 +4786,19 @@ ${roleContextParts.join('\n')}`;
                                   const cat: PaymentCategory =
                                     guide.step === 'custom_loan_amount'
                                       ? 'loan_repayment'
-                                      : guide.step === 'custom_other_amount'
-                                        ? 'other'
-                                        : 'contribution';
+                                      : guide.step === 'custom_growth_amount'
+                                        ? 'growth'
+                                        : guide.step === 'custom_other_amount'
+                                          ? 'other'
+                                          : 'contribution';
                                   const notes =
                                     cat === 'contribution'
                                       ? `Custom weekly contribution (KSh ${parsedCustom}) via SAVA *334#`
                                       : cat === 'loan_repayment'
                                         ? 'Loan repayment via SAVA *334#'
-                                        : 'Voluntary group/savings deposit via SAVA *334#';
+                                        : cat === 'growth'
+                                          ? 'Group Growth Fund contribution via SAVA *334#'
+                                          : 'Voluntary group/savings deposit via SAVA *334#';
                                   resolveAndLaunchDirect(cat, parsedCustom, notes);
                                 }}
                                 className="px-3 py-1.5 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 text-white font-semibold text-[11px] cursor-pointer"
@@ -4515,7 +4850,9 @@ ${roleContextParts.join('\n')}`;
                               ? 'penalty_income'
                               : draft.category === 'loan_repayment'
                                 ? 'loan_repayment'
-                                : 'individual_savings',
+                                : draft.category === 'growth'
+                                  ? 'group_growth'
+                                  : 'individual_savings',
                         amountKes: draft.amountKes,
                         simSlot: draft.simSlot,
                         treasurerPhone: draft.treasurerPhone,
@@ -4644,17 +4981,16 @@ ${roleContextParts.join('\n')}`;
                               </div>
                               <a
                                 href={directAllyUri}
+                                target="_top"
+                                rel="noopener"
                                 aria-disabled={payCardBusyId === msg.id}
                                 onClick={(e) => {
-                                  if (payCardBusyId === msg.id) {
-                                    e.preventDefault();
-                                    return;
-                                  }
-                                  markExternalAppLaunchWindow(600_000);
+                                  e.preventDefault();
+                                  if (payCardBusyId === msg.id) return;
                                   void handleConfirmAndTriggerPayment(
                                     msg.id,
                                     { ...draft, requestId: resolvedRequestId },
-                                    { skipBrowserLaunch: true }
+                                    { skipBrowserLaunch: false }
                                   );
                                 }}
                                 className={`w-full py-2 px-3 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold text-xs flex items-center justify-center gap-1.5 ${
@@ -4726,6 +5062,8 @@ ${roleContextParts.join('\n')}`;
                               <div className="flex flex-wrap items-center gap-2">
                                 <a
                                   href={directAllyUri}
+                                  target="_top"
+                                  rel="noopener"
                                   onClick={() => markExternalAppLaunchWindow(600_000)}
                                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-[11px] font-semibold"
                                 >
@@ -5094,13 +5432,23 @@ ${roleContextParts.join('\n')}`;
 
             {actionNotice && (
               <div
-                className={`rounded-xl px-3 py-2 text-[11px] border ${
-                  /^(Unable|Assistant|Notice)/i.test(actionNotice)
+                className={`rounded-xl px-3 py-2 text-[11px] border space-y-2 ${
+                  /^(Unable|Assistant|Notice|Microphone|Voice|Speech|No\s)/i.test(actionNotice)
                     ? 'border-amber-300 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
                     : 'border-emerald-200 bg-emerald-50/70 dark:bg-emerald-950/25 text-[#0E6B38] dark:text-[#6EE7A0]'
                 }`}
               >
-                {actionNotice}
+                <div>{actionNotice}</div>
+                {voiceStandaloneUrl && (
+                  <a
+                    href={voiceStandaloneUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] px-2.5 py-1.5 text-[11px] font-semibold text-white"
+                  >
+                    Open Portal in Chrome
+                  </a>
+                )}
               </div>
             )}
 

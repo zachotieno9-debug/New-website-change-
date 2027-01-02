@@ -64,6 +64,7 @@ import {
 } from '../lib/portalService';
 import { CompanionAppsHubCard } from './CompanionAppsHubCard';
 import { MemberAvatar } from './MemberAvatar';
+import { LinkifiedNoticeText, NoticeMeetingLinkBar } from './LinkifiedNoticeText';
 
 interface AnnouncementsAndCalendarProps {
   currentUser: UserAccount;
@@ -74,6 +75,7 @@ interface AnnouncementsAndCalendarProps {
   noticeReceipts?: NoticeReceiptRecord[];
   onAcknowledgeNotice?: (notice: AnnouncementRecord) => Promise<void>;
   onArchiveNotice?: (noticeId: string) => Promise<void>;
+  onJoinConnectMeeting?: (meetingId: string) => void;
   isOnline?: boolean;
 }
 
@@ -86,6 +88,7 @@ export function AnnouncementsAndCalendarView({
   noticeReceipts = [],
   onAcknowledgeNotice,
   onArchiveNotice,
+  onJoinConnectMeeting,
   isOnline = true,
 }: AnnouncementsAndCalendarProps) {
   const isOfficer = ['secretary', 'treasurer', 'chairperson', 'admin'].includes(currentUser.role);
@@ -483,9 +486,15 @@ export function AnnouncementsAndCalendarView({
                         </div>
                       </div>
 
-                      <p className="text-xs text-[#14231B] dark:text-[#D5E3D9] leading-relaxed whitespace-pre-wrap">
-                        {a.body}
-                      </p>
+                      <LinkifiedNoticeText
+                        text={a.body}
+                        onJoinConnectMeeting={onJoinConnectMeeting}
+                        className="text-xs text-[#14231B] dark:text-[#D5E3D9] leading-relaxed whitespace-pre-wrap"
+                      />
+                      <NoticeMeetingLinkBar
+                        text={a.body}
+                        onJoinConnectMeeting={onJoinConnectMeeting}
+                      />
 
                       {isOfficer && (
                         <div className="pt-1 text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] flex flex-wrap items-center gap-2">
@@ -556,9 +565,16 @@ export function AnnouncementsAndCalendarView({
                         </span>
                       </span>
                     </div>
-                    <p className="text-xs text-[#14231B] dark:text-[#D5E3D9] leading-relaxed whitespace-pre-wrap">
-                      {a.body}
-                    </p>
+                    <LinkifiedNoticeText
+                      text={a.body}
+                      onJoinConnectMeeting={onJoinConnectMeeting}
+                      className="text-xs text-[#14231B] dark:text-[#D5E3D9] leading-relaxed whitespace-pre-wrap"
+                    />
+                    <NoticeMeetingLinkBar
+                      text={a.body}
+                      onJoinConnectMeeting={onJoinConnectMeeting}
+                      compact
+                    />
                     {isOfficer && receiptsList.length > 0 && (
                       <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
                         Receipts ({receiptsList.length}

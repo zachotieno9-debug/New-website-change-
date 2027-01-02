@@ -108,7 +108,10 @@ import {
   verifyAndPostPaymentRequest,
   verifyAndPostStandardPaymentRequest,
   verifyAndPostTreasurerSubmissionDirect,
+  buildAlliesTreasurerCommandUri,
+  launchAlliesTreasurerApp,
 } from '../lib/portalService';
+import { createTreasuryCommand } from '../lib/treasuryService';
 import {
   classifyIncomingMpesaAmount,
   evaluateAutoReconcilableSubmission,
@@ -214,6 +217,7 @@ interface TreasurerWorkspaceProps {
   reversalRequests?: ReversalRequestRecord[];
   disbursementBatches?: DisbursementBatchRecord[];
   disbursementItems?: DisbursementItemRecord[];
+  payoutPhoneConfirmations?: import('../types/portal').PayoutPhoneConfirmationRecord[];
   reconciliationSnapshots?: ReconciliationSnapshotRecord[];
 }
 
@@ -249,6 +253,7 @@ export function TreasurerWorkspace({
   reversalRequests = [],
   disbursementBatches = [],
   disbursementItems = [],
+  payoutPhoneConfirmations = [],
   reconciliationSnapshots = [],
 }: TreasurerWorkspaceProps) {
   const [subTab, setSubTab] = useState<
@@ -552,10 +557,52 @@ export function TreasurerWorkspace({
     [transactions, loans, repayments, contributions]
   );
 
+  const [quickCheckBusy, setQuickCheckBusy] = useState(false);
+  const [quickCheckLaunchUri, setQuickCheckLaunchUri] = useState<string | null>(null);
+  const [quickCheckNotice, setQuickCheckNotice] = useState<string>('');
+
+  const mpesaAcc = useMemo(
+    () => (treasuryAccounts || []).find((a) => a.accountId === 'mpesa_main'),
+    [treasuryAccounts]
+  );
+
   const mshwariAcc = useMemo(
     () => (treasuryAccounts || []).find((a) => a.accountId === 'mshwari_savings'),
     [treasuryAccounts]
   );
+
+  const handleQuickCheckMshwariBalance = async () => {
+    setQuickCheckBusy(true);
+    setQuickCheckNotice('');
+    try {
+      const purposeText =
+        'Check M-Shwari Deposit Account balance via *334# and auto-sync Safaricom SMS';
+      const cmdId = await createTreasuryCommand({
+        actor: currentUser,
+        commandType: 'CHECK_MSHWARI_BALANCE',
+        amountKes: 0,
+        purpose: purposeText,
+      });
+      const uri = buildAlliesTreasurerCommandUri({
+        commandId: cmdId,
+        commandType: 'CHECK_MSHWARI_BALANCE',
+        amountKes: 0,
+        purpose: purposeText,
+        mode: 'background',
+      });
+      setQuickCheckLaunchUri(uri);
+      launchAlliesTreasurerApp(uri);
+      setQuickCheckNotice(
+        `Balance check ${cmdId} sent to Allies Treasurer (*334# overlay). Enter PIN on the prompt; once Safaricom SMS arrives, your M-Shwari balance updates here automatically.`
+      );
+    } catch (err) {
+      setQuickCheckNotice(
+        err instanceof Error ? err.message : 'Unable to start *334# M-Shwari balance check.'
+      );
+    } finally {
+      setQuickCheckBusy(false);
+    }
+  };
 
   const mpesaHolding = useMemo(
     () =>
@@ -1611,12 +1658,14 @@ export function TreasurerWorkspace({
             : 'penalty_absence'
           : linkedReq?.category === 'contribution'
             ? 'contribution'
-            : linkedReq?.category === 'other'
-              ? !/\[Target:\s*Individual Savings\]/i.test(linkedReq.notes || '') &&
-                /\[Target:\s*Group Growth Fund\]|group\s+growth/i.test(linkedReq.notes || '')
-                ? 'group_growth'
-                : 'individual_savings'
-              : classification.defaultAllocation);
+            : linkedReq?.category === 'growth'
+              ? 'group_growth'
+              : linkedReq?.category === 'other'
+                ? !/\[Target:\s*Individual Savings\]/i.test(linkedReq.notes || '') &&
+                  /\[Target:\s*Group Growth Fund\]|group\s+growth/i.test(linkedReq.notes || '')
+                  ? 'group_growth'
+                  : 'individual_savings'
+                : classification.defaultAllocation);
 
     if (!chosenAllocation) {
       setSubErr(
@@ -2138,7 +2187,9 @@ export function TreasurerWorkspace({
       `Period: ${startDate} to ${endDate}`,
       `Individual Savings Pool (${groupConfig.savingsPercentage}%): ${formatKes(report.totalIndividualSavingsPoolKes)}`,
       `Group Growth Fund (${groupConfig.growthPercentage}%): ${formatKes(report.totalGroupGrowthFundKes)}`,
-      `M-Shwari Holding (Manual Record): ${formatKes(report.manualMshwariHoldingsKes)}`,
+      `M-Shwari Storage (${mshwariAcc?.hasConfirmedBalance ? 'Confirmed' : 'Ledger'}): ${formatKes(
+        mshwariAcc?.hasConfirmedBalance ? mshwariAcc.confirmedBalanceKes : report.manualMshwariHoldingsKes
+      )}`,
       `Outstanding Loans: ${formatKes(report.totalOutstandingLoansKes)}`,
       `Penalties: ${formatKes(report.totalPenaltyIncomeKes)} · Interest: ${formatKes(report.totalInterestIncomeKes)}`,
       `Prepared by Treasurer: ${currentUser.displayName}`,
@@ -2255,36 +2306,62 @@ export function TreasurerWorkspace({
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           {/* 1. Verified in M-Pesa */}
           <div className="bg-black/25 rounded-lg p-3 border border-emerald-700/30">
-            <div className="text-[11px] font-medium text-emerald-300 flex items-center justify-between">
-              <span>Verified M-Pesa Inflow</span>
+            <div className="text-[11px] font-medium text-emerald-300 flex items-center justify-between gap-2">
+              <span>Verified M-Pesa Balance</span>
               <span className="text-[10px] bg-emerald-900/60 text-emerald-200 px-1.5 py-0.5 rounded">
-                {mpesaHolding.verifiedPaymentsCount} payments
+                {mpesaAcc?.hasConfirmedBalance ? 'App Synced' : `${mpesaHolding.verifiedPaymentsCount} payments`}
               </span>
             </div>
             <div className="font-mono-num tabular-nums text-xl sm:text-2xl font-bold text-white mt-1">
-              {formatKes(mpesaHolding.verifiedPaymentsTotalKes)}
+              {formatKes(
+                mpesaAcc?.hasConfirmedBalance
+                  ? mpesaAcc.confirmedBalanceKes
+                  : mpesaHolding.pendingDepositToMshwariKes
+              )}
             </div>
             <div className="text-[10px] text-emerald-400/80 mt-0.5">
-              Verified received via M-Pesa send money
+              Verified inflow: {formatKes(mpesaHolding.verifiedPaymentsTotalKes)} ({mpesaHolding.verifiedPaymentsCount}{' '}
+              {mpesaHolding.verifiedPaymentsCount === 1 ? 'payment' : 'payments'})
             </div>
           </div>
 
           {/* 2. Confirmed M-Shwari Balance */}
           <div className="bg-black/25 rounded-lg p-3 border border-sky-700/30">
-            <div className="text-[11px] font-medium text-sky-300 flex items-center justify-between">
+            <div className="text-[11px] font-medium text-sky-300 flex items-center justify-between gap-2">
               <span>Confirmed M-Shwari Balance</span>
-              <span className="text-[10px] bg-sky-900/60 text-sky-200 px-1.5 py-0.5 rounded">
-                {mshwariAcc?.hasConfirmedBalance ? 'Safaricom SMS' : 'Pending'}
-              </span>
+              <button
+                type="button"
+                disabled={quickCheckBusy}
+                onClick={() => void handleQuickCheckMshwariBalance()}
+                className="text-[10px] bg-sky-500 hover:bg-sky-400 text-sky-950 font-bold px-2 py-0.5 rounded cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                {quickCheckBusy ? 'Dialing...' : mshwariAcc?.hasConfirmedBalance ? 'Refresh *334#' : 'Confirm (*334#)'}
+              </button>
             </div>
             <div className="font-mono-num tabular-nums text-xl sm:text-2xl font-bold text-sky-100 mt-1">
               {mshwariAcc?.hasConfirmedBalance ? formatKes(mshwariAcc.confirmedBalanceKes) : 'Unverified'}
             </div>
-            <div className="text-[10px] text-sky-400/80 mt-0.5">
-              {mshwariAcc?.lastMpesaCode
-                ? `Ref: ${mshwariAcc.lastMpesaCode} • ${mshwariAcc.lastConfirmedAtIso ? mshwariAcc.lastConfirmedAtIso.slice(0, 10) : ''}`
-                : 'Awaiting balance SMS'}
+            <div className="text-[10px] text-sky-400/80 mt-0.5 flex items-center justify-between gap-2">
+              <span>
+                {mshwariAcc?.hasConfirmedBalance
+                  ? `${mshwariAcc.lastMpesaCode ? `Ref: ${mshwariAcc.lastMpesaCode} • ` : ''}${mshwariAcc.lastConfirmedAtIso ? mshwariAcc.lastConfirmedAtIso.slice(0, 10) : 'Safaricom SMS'}`
+                  : 'Tap Confirm (*334#) to read M-Shwari SMS'}
+              </span>
+              {quickCheckLaunchUri && (
+                <a
+                  href={quickCheckLaunchUri}
+                  onClick={() => markExternalAppLaunchWindow(600_000)}
+                  className="underline text-sky-200 hover:text-white shrink-0"
+                >
+                  Open App
+                </a>
+              )}
             </div>
+            {quickCheckNotice && (
+              <div className="mt-1.5 text-[10px] text-sky-200 bg-sky-950/60 border border-sky-700/40 rounded px-2 py-1">
+                {quickCheckNotice}
+              </div>
+            )}
           </div>
 
           {/* 3. Pending Deposit to M-Shwari */}
@@ -2397,12 +2474,18 @@ export function TreasurerWorkspace({
         </div>
 
         <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-4 sm:p-5">
-          <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">M-Shwari Holding (Manual Record)</div>
+          <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">M-Shwari Storage (Synced)</div>
           <div className="font-mono-num text-2xl font-bold text-[#14231B] dark:text-[#EAF2EC] mt-1.5">
-            {formatKes(treasuryTotals.manualMshwariHoldingsKes)}
+            {formatKes(
+              mshwariAcc?.hasConfirmedBalance
+                ? mshwariAcc.confirmedBalanceKes
+                : treasuryTotals.manualMshwariHoldingsKes
+            )}
           </div>
           <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] mt-1">
-            Expenses recorded: {formatKes(treasuryTotals.totalGroupExpensesKes)}
+            {mshwariAcc?.hasConfirmedBalance
+              ? `Synced via Allies Treasurer${mshwariAcc.lastMpesaCode ? ` · Ref ${mshwariAcc.lastMpesaCode}` : ''}`
+              : `Awaiting *334# SMS sync · Expenses: ${formatKes(treasuryTotals.totalGroupExpensesKes)}`}
           </div>
         </div>
 
@@ -2417,13 +2500,11 @@ export function TreasurerWorkspace({
         </div>
       </div>
 
-      {/* Manual Storage Disclaimer */}
-      <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-xl p-4 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
-        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+      {/* Live M-Shwari & M-Pesa Auto-Sync Notice */}
+      <div className="bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-900/60 rounded-xl p-4 text-xs text-emerald-950 dark:text-emerald-200 flex items-start gap-2.5">
+        <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-[#0E6B38] dark:text-[#6EE7A0]" />
         <div>
-          <strong>Ledger Accounting & M-Shwari Verification Notice:</strong> Balances above are
-          calculated strictly from posted ledger transactions. M-Shwari storage balances are manually
-          recorded by the Treasurer and are not automatically verified against mobile-money APIs.
+          <strong>Live Ledger &amp; Allies Treasurer Sync:</strong> Member savings and growth pools come strictly from verified ledger posts, while <strong>M-Pesa Balance</strong> and <strong>M-Shwari Storage</strong> sync automatically from <strong>Allies Treasurer</strong> SMS verification and <strong>*334#</strong> balance inquiries (with zero PIN storage).
         </div>
       </div>
 
@@ -2957,7 +3038,9 @@ export function TreasurerWorkspace({
                         ? 'Fine / Penalty'
                         : req.category === 'loan_repayment'
                           ? 'Loan Repayment'
-                          : 'Approved Member Payment';
+                          : req.category === 'growth'
+                            ? 'Growth Fund (Group Growth)'
+                            : 'Approved Member Payment';
 
                   const statusLabel =
                     req.status === 'awaiting_verification'
@@ -3199,6 +3282,17 @@ export function TreasurerWorkspace({
                         </div>
                       )}
 
+                      {req.category === 'growth' && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs">
+                          <span className="font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+                            Ledger Fund Allocation: 100% Group Growth Fund
+                          </span>
+                          <span className="text-[#4B5E52] dark:text-[#9DB0A2]">
+                            Posts directly to the Group Growth ledger &amp; issues member Growth receipt on verification.
+                          </span>
+                        </div>
+                      )}
+
                       {req.category === 'other' && (
                         <div className="flex flex-wrap items-center gap-3 p-3 rounded-lg bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] text-xs">
                           <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
@@ -3425,12 +3519,14 @@ export function TreasurerWorkspace({
                           : 'penalty_absence'
                         : linkedReq?.category === 'contribution'
                           ? 'contribution'
-                          : linkedReq?.category === 'other'
-                            ? !/\[Target:\s*Individual Savings\]/i.test(linkedReq.notes || '') &&
-                              /\[Target:\s*Group Growth Fund\]|group\s+growth/i.test(linkedReq.notes || '')
-                              ? 'group_growth'
-                              : 'individual_savings'
-                            : defaultClassAlloc);
+                          : linkedReq?.category === 'growth'
+                            ? 'group_growth'
+                            : linkedReq?.category === 'other'
+                              ? !/\[Target:\s*Individual Savings\]/i.test(linkedReq.notes || '') &&
+                                /\[Target:\s*Group Growth Fund\]|group\s+growth/i.test(linkedReq.notes || '')
+                                ? 'group_growth'
+                                : 'individual_savings'
+                              : defaultClassAlloc);
                   const memberActiveLoans = loans.filter(
                     (l) =>
                       l.memberUid === chosenMemberUid &&
@@ -5089,7 +5185,11 @@ export function TreasurerWorkspace({
           paymentRequests={paymentRequests}
           treasurerSubmissions={treasurerSubmissions}
           groupConfig={groupConfig}
-          manualMshwariHoldingsKes={treasuryTotals.manualMshwariHoldingsKes}
+          manualMshwariHoldingsKes={
+            mshwariAcc?.hasConfirmedBalance
+              ? mshwariAcc.confirmedBalanceKes
+              : treasuryTotals.manualMshwariHoldingsKes
+          }
           currentWeekMondayIso={currentWeekInfo.weekMonday}
         />
       )}
@@ -6476,9 +6576,15 @@ export function TreasurerWorkspace({
               </div>
               <div>
                 <span className="text-[#4B5E52] dark:text-[#9DB0A2]">
-                  M-Shwari Holding (Manual Record):
+                  M-Shwari Storage ({mshwariAcc?.hasConfirmedBalance ? 'Synced' : 'Ledger'}):
                 </span>{' '}
-                <strong className="font-mono-num">{formatKes(report.manualMshwariHoldingsKes)}</strong>
+                <strong className="font-mono-num">
+                  {formatKes(
+                    mshwariAcc?.hasConfirmedBalance
+                      ? mshwariAcc.confirmedBalanceKes
+                      : report.manualMshwariHoldingsKes
+                  )}
+                </strong>
               </div>
               <div>
                 <span className="text-[#4B5E52] dark:text-[#9DB0A2]">Penalty Income:</span>{' '}
@@ -6578,6 +6684,10 @@ export function TreasurerWorkspace({
           disbursementBatches={disbursementBatches}
           disbursementItems={disbursementItems}
           memberPhonesByUid={memberPhonesByUid}
+          treasuryAccounts={treasuryAccounts}
+          treasuryCommands={treasuryCommands}
+          treasurerSubmissions={treasurerSubmissions}
+          payoutPhoneConfirmations={payoutPhoneConfirmations}
         />
       )}
     </div>

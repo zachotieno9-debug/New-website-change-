@@ -45,9 +45,9 @@ function readEnvString(value: unknown): string {
 }
 
 const OFFICIAL_ALLY_MEMBER_APK_URL =
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.5/AllyMember.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.3.6/AllyMember.apk';
 const OFFICIAL_ALLIES_TREASURER_APK_URL =
-  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.5/AlliesTreasurer.apk';
+  'https://github.com/zachotieno9-debug/Success-allies-apps/releases/download/v1.1.6/AlliesTreasurer.apk';
 const DEFAULT_CONNECT_API_BASE = 'https://success-allies-portal-8.onrender.com';
 
 const configuredAllyMemberApkUrl =

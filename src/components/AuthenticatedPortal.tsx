@@ -77,6 +77,7 @@ import {
 } from '../lib/portalService';
 import { createConnectMeetingApi } from '../lib/connectService';
 import {
+  extractConnectJoinUrlFromText,
   extractConnectMeetingIdFromText,
   isConnectMeetingKeepAliveActive,
 } from '../lib/connectHelpers';
@@ -139,12 +140,15 @@ import {
   type TreasuryCommandRecord,
   type DisbursementBatchRecord,
   type DisbursementItemRecord,
+  type PayoutPhoneConfirmationRecord,
   type ReconciliationSnapshotRecord,
   type StoredAgendaRecord,
 } from '../types/portal';
 import {
+  decideMshwariWithdrawalCommand,
   subscribeDisbursementBatches,
   subscribeDisbursementItems,
+  subscribePayoutPhoneConfirmations,
   subscribeReconciliationSnapshots,
   subscribeReversalRequests,
   subscribeTreasuryAccounts,
@@ -342,6 +346,7 @@ export function AuthenticatedPortal({
   const [treasuryCommands, setTreasuryCommands] = useState<TreasuryCommandRecord[]>([]);
   const [disbursementBatches, setDisbursementBatches] = useState<DisbursementBatchRecord[]>([]);
   const [disbursementItems, setDisbursementItems] = useState<DisbursementItemRecord[]>([]);
+  const [payoutPhoneConfirmations, setPayoutPhoneConfirmations] = useState<PayoutPhoneConfirmationRecord[]>([]);
   const [reconciliationSnapshots, setReconciliationSnapshots] = useState<ReconciliationSnapshotRecord[]>([]);
   const [storedAgendas, setStoredAgendas] = useState<StoredAgendaRecord[]>([]);
   const [sharedRoleNotice, setSharedRoleNotice] = useState('');
@@ -384,8 +389,11 @@ export function AuthenticatedPortal({
     }
   });
   const [meetNoticeCopied, setMeetNoticeCopied] = useState(false);
+  const [notifWdBusyId, setNotifWdBusyId] = useState<string | null>(null);
+  const [notifWdNotes, setNotifWdNotes] = useState<Record<string, string>>({});
+  const [notifWdFeedback, setNotifWdFeedback] = useState<Record<string, string>>({});
   const [secFocusSubTab, setSecFocusSubTab] = useState<{
-    tab: 'minutes' | 'meetings' | 'dispatch';
+    tab: 'minutes' | 'meetings' | 'dispatch' | 'treasury_approvals';
     tick: number;
   }>({ tab: 'minutes', tick: 0 });
   const [treasFocusSubTab, setTreasFocusSubTab] = useState<{
@@ -402,7 +410,8 @@ export function AuthenticatedPortal({
       | 'alerts'
       | 'audit'
       | 'treasurer_oversight'
-      | 'secretary_oversight';
+      | 'secretary_oversight'
+      | 'treasury_approvals';
     tick: number;
   }>({ tab: 'approvals', tick: 0 });
   const [directoryLoaded, setDirectoryLoaded] = useState(false);
@@ -1131,6 +1140,7 @@ export function AuthenticatedPortal({
     unsubs.push(subscribeReversalRequests(userAccount, setReversalRequests));
     unsubs.push(subscribeTreasuryCommands(userAccount, setTreasuryCommands));
     unsubs.push(subscribeDisbursementItems(userAccount, setDisbursementItems));
+    unsubs.push(subscribePayoutPhoneConfirmations(userAccount, setPayoutPhoneConfirmations));
     unsubs.push(subscribeStoredAgendas(setStoredAgendas));
     if (isFinanceOfficer || userAccount.role === 'secretary') {
       unsubs.push(subscribeTreasuryAccounts(setTreasuryAccounts));
@@ -1696,7 +1706,11 @@ export function AuthenticatedPortal({
         secretaryCanRecord: true,
       })
         .then((res) => res)
-        .catch(() => null);
+        .catch(() => {
+          // Clear cached failure so the next wave/focus can retry cleanly
+          connectAutoCreateRef.current.delete(input.scheduledDate);
+          return null;
+        });
       connectAutoCreateRef.current.set(input.scheduledDate, promise);
       return promise;
     },
@@ -1809,7 +1823,7 @@ export function AuthenticatedPortal({
 
     if (candidates.length === 0 && openRequestsToCheck.length === 0) return;
 
-    const memberProfiles = directory.map((d) => ({
+    const memberProfiles = filterCountedApprovedMembers(directory).map((d) => ({
       uid: d.uid,
       displayName: d.displayName,
       phone: memberPhonesByUid[d.uid] || '',
@@ -2661,7 +2675,9 @@ export function AuthenticatedPortal({
           ? 'meetings'
           : target.subTab === 'dispatch'
             ? 'dispatch'
-            : 'minutes';
+            : target.subTab === 'treasury_approvals'
+              ? 'treasury_approvals'
+              : 'minutes';
       setSecFocusSubTab((prev) => ({ tab, tick: prev.tick + 1 }));
     } else if (target.nav === 'treasurer') {
       const validTabs = [
@@ -2688,6 +2704,7 @@ export function AuthenticatedPortal({
         'audit',
         'treasurer_oversight',
         'secretary_oversight',
+        'treasury_approvals',
       ] as const;
       const tab = validTabs.includes(target.subTab as (typeof validTabs)[number])
         ? (target.subTab as (typeof validTabs)[number])
@@ -2726,6 +2743,24 @@ export function AuthenticatedPortal({
         handleSavaNavigate({ nav: 'announcements', label: 'Announcements & Meetings' });
         return;
       }
+      if (notif.relatedEntityType === 'treasury_command') {
+        if (canChairperson) {
+          handleSavaNavigate({
+            nav: 'chairperson',
+            subTab: 'treasury_approvals',
+            label: 'Treasury Approvals',
+          });
+          return;
+        }
+        if (canSecretary) {
+          handleSavaNavigate({
+            nav: 'secretary',
+            subTab: 'treasury_approvals',
+            label: 'Treasury Approvals',
+          });
+          return;
+        }
+      }
       if (
         notif.category === 'compliance_alert' ||
         notif.relatedEntityType === 'contribution' ||
@@ -2761,6 +2796,47 @@ export function AuthenticatedPortal({
       handleSavaNavigate({ nav: 'member', subTab: 'loans', label: 'My Loans' });
     },
     [canChairperson, canSecretary, canTreasurer, handleSavaNavigate, userAccount.uid]
+  );
+
+  const handleNotifWithdrawalDecision = useCallback(
+    async (commandId: string, notifId: string | undefined, decision: 'approved' | 'rejected') => {
+      const note = (notifWdNotes[commandId] || '').trim();
+      if (decision === 'rejected' && !note) {
+        setNotifWdFeedback((prev) => ({
+          ...prev,
+          [commandId]: 'Enter a short reason before rejecting.',
+        }));
+        return;
+      }
+      setNotifWdBusyId(commandId);
+      setNotifWdFeedback((prev) => ({ ...prev, [commandId]: '' }));
+      try {
+        const nextStatus = await decideMshwariWithdrawalCommand({
+          commandId,
+          actor: userAccount,
+          decision,
+          note,
+        });
+        if (notifId) void markNotificationRead(notifId);
+        setNotifWdFeedback((prev) => ({
+          ...prev,
+          [commandId]:
+            nextStatus === 'APPROVED'
+              ? 'Fully approved! Treasurer can now trigger *334# withdrawal.'
+              : nextStatus === 'CANCELLED'
+                ? 'Withdrawal rejected.'
+                : 'Your approval recorded. Waiting for the other officer.',
+        }));
+      } catch (err) {
+        setNotifWdFeedback((prev) => ({
+          ...prev,
+          [commandId]: err instanceof Error ? err.message : 'Unable to save decision.',
+        }));
+      } finally {
+        setNotifWdBusyId(null);
+      }
+    },
+    [notifWdNotes, userAccount]
   );
 
   const visibleNav = navItems.filter((n) => n.visible);
@@ -3019,6 +3095,84 @@ export function AuthenticatedPortal({
                           <p className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2] leading-relaxed">
                             {n.message}
                           </p>
+                          {n.relatedEntityType === 'treasury_command' &&
+                            n.relatedEntityId &&
+                            (canChairperson || canSecretary) && (() => {
+                              const cmd = treasuryCommands.find(
+                                (c) => c.commandId === n.relatedEntityId
+                              );
+                              if (!cmd || cmd.commandType !== 'WITHDRAW_FROM_MSHWARI') return null;
+                              const chairSt = cmd.chairpersonDecision?.status || 'pending';
+                              const secSt = cmd.secretaryDecision?.status || 'pending';
+                              const needsMine =
+                                cmd.status === 'AWAITING_APPROVAL' &&
+                                cmd.requestedByUid !== userAccount.uid &&
+                                (userAccount.role === 'chairperson'
+                                  ? chairSt === 'pending'
+                                  : userAccount.role === 'secretary'
+                                    ? secSt === 'pending'
+                                    : chairSt === 'pending' || secSt === 'pending');
+                              return (
+                                <div className="mt-1.5 rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-[#241B0D] p-2 space-y-1.5">
+                                  <div className="flex items-center justify-between text-[10px] font-semibold text-amber-900 dark:text-amber-200">
+                                    <span>Chair: {chairSt.toUpperCase()}</span>
+                                    <span>Sec: {secSt.toUpperCase()}</span>
+                                    <span>{cmd.status}</span>
+                                  </div>
+                                  {needsMine && (
+                                    <>
+                                      <input
+                                        type="text"
+                                        placeholder="Reason (required if rejecting)"
+                                        value={notifWdNotes[cmd.commandId] || ''}
+                                        onChange={(e) =>
+                                          setNotifWdNotes((prev) => ({
+                                            ...prev,
+                                            [cmd.commandId]: e.target.value,
+                                          }))
+                                        }
+                                        className="w-full rounded border border-amber-300 dark:border-amber-800 bg-white dark:bg-[#121F17] px-2 py-1 text-[11px] text-[#14231B] dark:text-[#EAF2EC]"
+                                      />
+                                      <div className="flex items-center gap-2">
+                                        <button
+                                          type="button"
+                                          disabled={notifWdBusyId === cmd.commandId}
+                                          onClick={() =>
+                                            void handleNotifWithdrawalDecision(
+                                              cmd.commandId,
+                                              n.id,
+                                              'approved'
+                                            )
+                                          }
+                                          className="flex-1 rounded bg-[#0E6B38] hover:bg-[#0B572D] px-2.5 py-1.5 text-[11px] font-semibold text-white disabled:opacity-50 cursor-pointer"
+                                        >
+                                          Approve
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={notifWdBusyId === cmd.commandId}
+                                          onClick={() =>
+                                            void handleNotifWithdrawalDecision(
+                                              cmd.commandId,
+                                              n.id,
+                                              'rejected'
+                                            )
+                                          }
+                                          className="flex-1 rounded bg-rose-600 hover:bg-rose-700 px-2.5 py-1.5 text-[11px] font-semibold text-white disabled:opacity-50 cursor-pointer"
+                                        >
+                                          Reject
+                                        </button>
+                                      </div>
+                                    </>
+                                  )}
+                                  {notifWdFeedback[cmd.commandId] && (
+                                    <div className="text-[10px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+                                      {notifWdFeedback[cmd.commandId]}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">
                             <div className="flex flex-wrap items-center gap-2">
                               {(connectMeetingIdInNotif || hasConnectFallbackUrl) && (
@@ -3038,6 +3192,23 @@ export function AuthenticatedPortal({
                                   Join Meeting Room
                                 </button>
                               )}
+                              {(() => {
+                                const copyUrl =
+                                  extractConnectJoinUrlFromText(n.message) || meetUrlInNotif;
+                                if (!copyUrl) return null;
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      void navigator.clipboard?.writeText(copyUrl);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#DCE5DC] dark:border-[#2A3D30] text-[#0E6B38] dark:text-[#6EE7A0] font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer"
+                                  >
+                                    <Copy className="w-3 h-3" />
+                                    Copy Link
+                                  </button>
+                                );
+                              })()}
                               {meetUrlInNotif && (
                                 <a
                                   href={meetUrlInNotif}
@@ -3169,9 +3340,31 @@ export function AuthenticatedPortal({
                         </p>
                       )}
                       {activePrimaryJoinLink && (
-                        <p className="text-[11px] font-mono-num text-[#0E6B38] dark:text-[#6EE7A0] break-all">
-                          Meeting Link: {activePrimaryJoinLink}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono-num text-[#0E6B38] dark:text-[#6EE7A0]">
+                          <a
+                            href={activePrimaryJoinLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => {
+                              if (activeConnectMondayMeeting) {
+                                e.preventDefault();
+                                setConnectMeetingDeepLink(activeConnectMondayMeeting.meetingId);
+                                setActiveNav('connect');
+                              }
+                            }}
+                            className="underline break-all hover:opacity-80"
+                          >
+                            Meeting Link: {activePrimaryJoinLink}
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => void navigator.clipboard?.writeText(activePrimaryJoinLink)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#0E6B38]/40 bg-white dark:bg-[#132018] text-[10px] font-sans font-semibold cursor-pointer"
+                          >
+                            <Copy className="w-3 h-3" />
+                            Copy
+                          </button>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -3671,9 +3864,16 @@ export function AuthenticatedPortal({
                 onChangeSubTab={setMemberSubTab}
                 onOpenProfile={() => setActiveNav('profile')}
                 onOpenLoanCalculator={() => setActiveNav('loan_calc')}
+                onJoinConnectMeeting={(meetingId) => {
+                  setConnectMeetingDeepLink(meetingId);
+                  setActiveNav('connect');
+                }}
                 reversalRequests={reversalRequests}
                 disbursementItems={disbursementItems}
                 memberPhone={memberPhonesByUid[userAccount.uid] || ''}
+                payoutPhoneConfirmation={
+                  payoutPhoneConfirmations.find((p) => p.memberUid === userAccount.uid) || null
+                }
                 payFocusTick={payFocusTick}
               />
             )}
@@ -3686,6 +3886,7 @@ export function AuthenticatedPortal({
                 governanceMinutes={minutes}
                 attendanceRecords={attendanceRecords}
                 meetingResponses={meetingResponses}
+                storedAgendas={storedAgendas}
                 initialMeetingId={connectMeetingDeepLink}
                 onClearInitialMeetingId={() => {
                   setConnectMeetingDeepLink(null);
@@ -3751,6 +3952,7 @@ export function AuthenticatedPortal({
                 reversalRequests={reversalRequests}
                 disbursementBatches={disbursementBatches}
                 disbursementItems={disbursementItems}
+                payoutPhoneConfirmations={payoutPhoneConfirmations}
                 reconciliationSnapshots={reconciliationSnapshots}
               />
             )}
@@ -3781,6 +3983,7 @@ export function AuthenticatedPortal({
                 focusAttendanceTick={focusChairAttendanceTick}
                 focusSubTab={chairFocusSubTab}
                 reversalRequests={reversalRequests}
+                treasuryAccounts={treasuryAccounts}
                 treasuryCommands={treasuryCommands}
               />
             )}
@@ -3803,6 +4006,10 @@ export function AuthenticatedPortal({
                 onArchiveNotice={(noticeId) =>
                   archiveNoticeManually({ noticeId, actor: userAccount })
                 }
+                onJoinConnectMeeting={(meetingId) => {
+                  setConnectMeetingDeepLink(meetingId);
+                  setActiveNav('connect');
+                }}
                 isOnline={isOnline}
               />
             )}

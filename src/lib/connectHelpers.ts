@@ -16,6 +16,41 @@ export function extractMeetingIdFromPathname(pathname: string): string | null {
   return match ? match[1] : null;
 }
 
+export function extractConnectMeetingIdFromHash(hash?: string | null): string | null {
+  const raw = String(hash || '').trim();
+  if (!raw) return null;
+  const match = raw.match(/^#\/?connect\/([a-zA-Z0-9_-]{8,128})\/?$/i);
+  if (match) return match[1];
+  const meetMatch = raw.match(/^#\/?meeting\/([a-zA-Z0-9_-]{8,128})\/?$/i);
+  return meetMatch ? meetMatch[1] : null;
+}
+
+export function generateSecureConnectMeetingId(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const b64url =
+    typeof btoa === 'function'
+      ? btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+      : Array.from(bytes)
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+  return `sac_${b64url}`;
+}
+
+export function buildCanonicalConnectJoinUrl(meetingId: string): string {
+  return `${CONNECT_JOIN_BASE_URL}${encodeURIComponent(meetingId)}`;
+}
+
 export function parseMeetingIdFromInput(input: string): string {
   const raw = String(input || '').trim();
   if (!raw) return '';
@@ -26,7 +61,9 @@ export function parseMeetingIdFromInput(input: string): string {
       const parsed = new URL(raw);
       const fromPath = extractMeetingIdFromPathname(parsed.pathname);
       if (fromPath) return fromPath;
-      const paramId = parsed.searchParams.get('meetingId');
+      const fromHash = extractConnectMeetingIdFromHash(parsed.hash);
+      if (fromHash) return fromHash;
+      const paramId = parsed.searchParams.get('meetingId') || parsed.searchParams.get('connect');
       if (paramId && /^[a-zA-Z0-9_-]{8,128}$/.test(paramId.trim())) {
         return paramId.trim();
       }
@@ -38,6 +75,12 @@ export function parseMeetingIdFromInput(input: string): string {
   const relativeMatch = raw.match(/\/meeting\/([a-zA-Z0-9_-]{8,128})/);
   if (relativeMatch) return relativeMatch[1];
 
+  const hashMatch = raw.match(/#\/?connect\/([a-zA-Z0-9_-]{8,128})/i);
+  if (hashMatch) return hashMatch[1];
+
+  const queryMatch = raw.match(/[?&](?:connect|meetingId)=([a-zA-Z0-9_-]{8,128})/i);
+  if (queryMatch) return queryMatch[1];
+
   const clean = raw.replace(/[^a-zA-Z0-9_-]/g, '');
   return /^[a-zA-Z0-9_-]{8,128}$/.test(clean) ? clean : '';
 }
@@ -48,6 +91,9 @@ export function extractConnectMeetingIdFromText(text?: string | null): string | 
 
   const pathMatch = raw.match(/\/meeting\/([a-zA-Z0-9_-]{8,128})/);
   if (pathMatch) return pathMatch[1];
+
+  const hashMatch = raw.match(/#\/?connect\/([a-zA-Z0-9_-]{8,128})/i);
+  if (hashMatch) return hashMatch[1];
 
   const queryMatch = raw.match(/[?&](?:connect|meetingId)=([a-zA-Z0-9_-]{8,128})/i);
   if (queryMatch) return queryMatch[1];
@@ -66,6 +112,28 @@ export function extractConnectMeetingIdFromSearch(search?: string | null): strin
     }
   } catch {
     // ignore malformed query string
+  }
+  return null;
+}
+
+export function extractFirstHttpUrlFromText(text?: string | null): string | null {
+  const raw = String(text || '');
+  if (!raw) return null;
+  const match = raw.match(/https?:\/\/[^\s<>"'|)\]]+/i);
+  if (!match) return null;
+  return match[0].replace(/[.,;:!?]+$/, '');
+}
+
+export function extractConnectJoinUrlFromText(text?: string | null): string | null {
+  const raw = String(text || '');
+  if (!raw) return null;
+  const meetingId = extractConnectMeetingIdFromText(raw);
+  if (meetingId) {
+    const urlMatches = raw.match(/https?:\/\/[^\s<>"'|)\]]+/gi) || [];
+    const matching = urlMatches
+      .map((u) => u.replace(/[.,;:!?]+$/, ''))
+      .find((u) => extractConnectMeetingIdFromText(u) === meetingId);
+    return matching || buildCanonicalConnectJoinUrl(meetingId);
   }
   return null;
 }

@@ -88,6 +88,7 @@ type LedgerViewKey =
   | 'mpesa'
   | 'mshwari'
   | 'savings'
+  | 'growth'
   | 'loans'
   | 'refunds'
   | 'other';
@@ -251,6 +252,14 @@ export const TreasuryManagementPanel: React.FC<TreasuryManagementPanelProps> = (
     [transactions]
   );
 
+  const groupGrowthMovements = useMemo(
+    () =>
+      transactions.filter(
+        (tx) => tx.fundCategory === 'group_growth' || tx.type === 'contribution_growth'
+      ),
+    [transactions]
+  );
+
   const activeLedgerRows = useMemo(() => {
     switch (ledgerTab) {
       case 'mpesa':
@@ -259,6 +268,8 @@ export const TreasuryManagementPanel: React.FC<TreasuryManagementPanelProps> = (
         return ledgerBuckets.mshwariMovements;
       case 'savings':
         return ledgerBuckets.memberSavingsMovements;
+      case 'growth':
+        return groupGrowthMovements;
       case 'loans':
         return ledgerBuckets.loanDisbursementMovements;
       case 'refunds':
@@ -266,7 +277,7 @@ export const TreasuryManagementPanel: React.FC<TreasuryManagementPanelProps> = (
       default:
         return ledgerBuckets.otherMovements;
     }
-  }, [ledgerTab, ledgerBuckets]);
+  }, [ledgerTab, ledgerBuckets, groupGrowthMovements]);
 
   const recon = useMemo(
     () =>
@@ -802,35 +813,49 @@ export const TreasuryManagementPanel: React.FC<TreasuryManagementPanelProps> = (
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           {/* 1. Verified in M-Pesa */}
           <div className="bg-black/25 rounded-lg p-3 border border-emerald-700/30">
-            <div className="text-[11px] font-medium text-emerald-300 flex items-center justify-between">
-              <span>Verified M-Pesa Inflow</span>
+            <div className="text-[11px] font-medium text-emerald-300 flex items-center justify-between gap-2">
+              <span>Verified M-Pesa Balance</span>
               <span className="text-[10px] bg-emerald-900/60 text-emerald-200 px-1.5 py-0.5 rounded">
-                {mpesaHolding.verifiedPaymentsCount} payments
+                {mpesaAcc?.hasConfirmedBalance ? 'App Synced' : `${mpesaHolding.verifiedPaymentsCount} payments`}
               </span>
             </div>
             <div className="font-mono-num tabular-nums text-xl sm:text-2xl font-bold text-white mt-1">
-              {formatKes(mpesaHolding.verifiedPaymentsTotalKes)}
+              {formatKes(
+                mpesaAcc?.hasConfirmedBalance
+                  ? mpesaAcc.confirmedBalanceKes
+                  : mpesaHolding.pendingDepositToMshwariKes
+              )}
             </div>
             <div className="text-[10px] text-emerald-400/80 mt-0.5">
-              Verified received via M-Pesa send money
+              Verified inflow: {formatKes(mpesaHolding.verifiedPaymentsTotalKes)} ({mpesaHolding.verifiedPaymentsCount}{' '}
+              {mpesaHolding.verifiedPaymentsCount === 1 ? 'payment' : 'payments'})
             </div>
           </div>
 
           {/* 2. Confirmed M-Shwari Balance */}
           <div className="bg-black/25 rounded-lg p-3 border border-sky-700/30">
-            <div className="text-[11px] font-medium text-sky-300 flex items-center justify-between">
+            <div className="text-[11px] font-medium text-sky-300 flex items-center justify-between gap-2">
               <span>Confirmed M-Shwari Balance</span>
-              <span className="text-[10px] bg-sky-900/60 text-sky-200 px-1.5 py-0.5 rounded">
-                {mshwariAcc?.hasConfirmedBalance ? 'Safaricom SMS' : 'Pending'}
-              </span>
+              <button
+                type="button"
+                disabled={busy === 'check_bal'}
+                onClick={handleBalanceCheckCommand}
+                className="text-[10px] bg-sky-500 hover:bg-sky-400 text-sky-950 font-bold px-2 py-0.5 rounded cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                {busy === 'check_bal'
+                  ? 'Dialing...'
+                  : mshwariAcc?.hasConfirmedBalance
+                    ? 'Refresh *334#'
+                    : 'Confirm (*334#)'}
+              </button>
             </div>
             <div className="font-mono-num tabular-nums text-xl sm:text-2xl font-bold text-sky-100 mt-1">
               {mshwariAcc?.hasConfirmedBalance ? formatKes(mshwariAcc.confirmedBalanceKes) : 'Unverified'}
             </div>
             <div className="text-[10px] text-sky-400/80 mt-0.5">
-              {mshwariAcc?.lastMpesaCode
-                ? `Ref: ${mshwariAcc.lastMpesaCode} • ${mshwariAcc.lastConfirmedAtIso ? mshwariAcc.lastConfirmedAtIso.slice(0, 10) : ''}`
-                : 'Awaiting balance SMS'}
+              {mshwariAcc?.hasConfirmedBalance
+                ? `${mshwariAcc.lastMpesaCode ? `Ref: ${mshwariAcc.lastMpesaCode} • ` : ''}${mshwariAcc.lastConfirmedAtIso ? mshwariAcc.lastConfirmedAtIso.slice(0, 10) : 'Safaricom SMS'}`
+                : 'Tap Confirm (*334#) to read M-Shwari SMS'}
             </div>
           </div>
 
@@ -1049,15 +1074,20 @@ export const TreasuryManagementPanel: React.FC<TreasuryManagementPanelProps> = (
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div className="rounded-2xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] p-3.5 shadow-xs">
           <div className="text-[11px] font-semibold uppercase text-[#4B5E52] dark:text-[#9DB0A2]">
-            M-Pesa Balance (External)
+            M-Pesa Balance (Verified)
           </div>
           <div className="mt-1 font-mono-num tabular-nums text-lg font-bold text-[#14231B] dark:text-[#EAF2EC]">
-            {mpesaAcc?.hasConfirmedBalance ? formatKes(mpesaAcc.confirmedBalanceKes) : 'Unverified'}
+            {mpesaAcc?.hasConfirmedBalance
+              ? formatKes(mpesaAcc.confirmedBalanceKes)
+              : formatKes(mpesaHolding.pendingDepositToMshwariKes)}
           </div>
           <div className="mt-1 text-[10px] text-[#4B5E52] dark:text-[#9DB0A2]">
-            Source: {mpesaAcc?.source || 'Not confirmed yet'}
+            Source:{' '}
+            {mpesaAcc?.hasConfirmedBalance
+              ? mpesaAcc.source || 'Allies Treasurer Sync'
+              : `Verified Inflows (${mpesaHolding.verifiedPaymentsCount} posted)`}
           </div>
-          {mpesaStale && (
+          {mpesaStale && !mpesaAcc?.hasConfirmedBalance && mpesaHolding.verifiedPaymentsCount === 0 && (
             <div className="mt-1 inline-flex items-center gap-1 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 px-1.5 py-0.5 text-[10px] font-semibold text-[#A56D0A] dark:text-[#FBBF24]">
               <AlertTriangle className="h-3 w-3" /> Stale / Unverified
             </div>
@@ -1065,8 +1095,18 @@ export const TreasuryManagementPanel: React.FC<TreasuryManagementPanelProps> = (
         </div>
 
         <div className="rounded-2xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] p-3.5 shadow-xs">
-          <div className="text-[11px] font-semibold uppercase text-[#4B5E52] dark:text-[#9DB0A2]">
-            M-Shwari Savings (External)
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[11px] font-semibold uppercase text-[#4B5E52] dark:text-[#9DB0A2]">
+              M-Shwari Savings (External)
+            </div>
+            <button
+              type="button"
+              disabled={busy === 'check_bal'}
+              onClick={handleBalanceCheckCommand}
+              className="text-[10px] font-semibold text-sky-700 dark:text-sky-300 hover:underline cursor-pointer"
+            >
+              *334# Sync
+            </button>
           </div>
           <div className="mt-1 font-mono-num tabular-nums text-lg font-bold text-[#14231B] dark:text-[#EAF2EC]">
             {mshwariAcc?.hasConfirmedBalance ? formatKes(mshwariAcc.confirmedBalanceKes) : 'Unverified'}
@@ -1305,53 +1345,55 @@ export const TreasuryManagementPanel: React.FC<TreasuryManagementPanelProps> = (
             </button>
           </div>
 
-          <form
-            onSubmit={handleManualBalanceRecord}
-            className="mt-3 space-y-2 border-t border-[#DCE5DC] dark:border-[#2A3D30] pt-3"
-          >
-            <div className="text-[11px] font-semibold text-[#4B5E52] dark:text-[#9DB0A2]">
-              Fallback Manual Balance Update
-            </div>
-            <select
-              value={balAccount}
-              onChange={(e) => setBalAccount(e.target.value as 'mpesa_main' | 'mshwari_savings')}
-              className="w-full rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] px-2.5 py-1.5 text-xs text-[#14231B] dark:text-[#EAF2EC]"
+          <details className="mt-3 border-t border-[#DCE5DC] dark:border-[#2A3D30] pt-3">
+            <summary className="cursor-pointer select-none text-[11px] font-semibold text-[#4B5E52] dark:text-[#9DB0A2] hover:text-[#14231B] dark:hover:text-[#EAF2EC]">
+              Manual Override (Emergency Fallback Only)
+            </summary>
+            <form
+              onSubmit={handleManualBalanceRecord}
+              className="mt-2.5 space-y-2"
             >
-              <option value="mpesa_main">M-Pesa Main Account</option>
-              <option value="mshwari_savings">M-Shwari General Savings</option>
-            </select>
-            <input
-              type="number"
-              min={0}
-              step="any"
-              required
-              placeholder="Confirmed Balance (KES)"
-              value={balValue}
-              onChange={(e) => setBalValue(e.target.value)}
-              className="w-full rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] px-2.5 py-1.5 text-xs text-[#14231B] dark:text-[#EAF2EC] font-mono-num tabular-nums"
-            />
-            <input
-              type="text"
-              placeholder="Source (e.g., Safaricom SMS)"
-              value={balSource}
-              onChange={(e) => setBalSource(e.target.value)}
-              className="w-full rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] px-2.5 py-1.5 text-xs text-[#14231B] dark:text-[#EAF2EC]"
-            />
-            <input
-              type="text"
-              placeholder="Optional M-Pesa ref code"
-              value={balRef}
-              onChange={(e) => setBalRef(e.target.value)}
-              className="w-full rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] px-2.5 py-1.5 text-xs text-[#14231B] dark:text-[#EAF2EC] font-mono"
-            />
-            <button
-              type="submit"
-              disabled={busy === 'manual_bal'}
-              className="w-full rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] px-2.5 py-1.5 text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125] cursor-pointer"
-            >
-              Save Confirmed Balance
-            </button>
-          </form>
+              <select
+                value={balAccount}
+                onChange={(e) => setBalAccount(e.target.value as 'mpesa_main' | 'mshwari_savings')}
+                className="w-full rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] px-2.5 py-1.5 text-xs text-[#14231B] dark:text-[#EAF2EC]"
+              >
+                <option value="mpesa_main">M-Pesa Main Account</option>
+                <option value="mshwari_savings">M-Shwari General Savings</option>
+              </select>
+              <input
+                type="number"
+                min={0}
+                step="any"
+                required
+                placeholder="Confirmed Balance (KES)"
+                value={balValue}
+                onChange={(e) => setBalValue(e.target.value)}
+                className="w-full rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] px-2.5 py-1.5 text-xs text-[#14231B] dark:text-[#EAF2EC] font-mono-num tabular-nums"
+              />
+              <input
+                type="text"
+                placeholder="Source (e.g., Safaricom SMS)"
+                value={balSource}
+                onChange={(e) => setBalSource(e.target.value)}
+                className="w-full rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] px-2.5 py-1.5 text-xs text-[#14231B] dark:text-[#EAF2EC]"
+              />
+              <input
+                type="text"
+                placeholder="Optional M-Pesa ref code"
+                value={balRef}
+                onChange={(e) => setBalRef(e.target.value)}
+                className="w-full rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] px-2.5 py-1.5 text-xs text-[#14231B] dark:text-[#EAF2EC] font-mono"
+              />
+              <button
+                type="submit"
+                disabled={busy === 'manual_bal'}
+                className="w-full rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] px-2.5 py-1.5 text-xs font-semibold text-[#14231B] dark:text-[#EAF2EC] hover:bg-[#F3F6F3] dark:hover:bg-[#1E3125] cursor-pointer"
+              >
+                Save Confirmed Balance
+              </button>
+            </form>
+          </details>
         </div>
       </div>
 
@@ -1377,36 +1419,128 @@ export const TreasuryManagementPanel: React.FC<TreasuryManagementPanelProps> = (
         </button>
 
         {openSections.withdraw && (
-          <form onSubmit={handleWithdrawCommand} className="mt-3 space-y-2.5">
-            <p className="text-[11px] text-amber-900 dark:text-amber-200">
-              Requires independent <strong>Chairperson AND Secretary</strong> approval of the exact amount &amp; purpose. Stops before PIN entry.
-            </p>
-            <input
-              type="number"
-              min={1}
-              step="any"
-              required
-              placeholder="Exact Amount (KES)"
-              value={withdrawAmt}
-              onChange={(e) => setWithdrawAmt(e.target.value)}
-              className="w-full rounded-xl border border-amber-300 dark:border-amber-800/70 bg-white dark:bg-[#121F17] px-3 py-2 text-xs text-[#14231B] dark:text-[#EAF2EC] font-mono-num tabular-nums"
-            />
-            <textarea
-              required
-              rows={2}
-              placeholder="Exact purpose / reason for withdrawal"
-              value={withdrawReason}
-              onChange={(e) => setWithdrawReason(e.target.value)}
-              className="w-full rounded-xl border border-amber-300 dark:border-amber-800/70 bg-white dark:bg-[#121F17] px-3 py-2 text-xs text-[#14231B] dark:text-[#EAF2EC]"
-            />
-            <button
-              type="submit"
-              disabled={busy === 'withdraw'}
-              className="w-full rounded-xl bg-[#A56D0A] hover:bg-[#8E5D08] dark:bg-[#D97706] dark:hover:bg-[#B45309] px-3 py-2 text-xs font-semibold text-white disabled:opacity-50 cursor-pointer"
-            >
-              Submit Withdrawal Approval Request
-            </button>
-          </form>
+          <div className="mt-3 space-y-4">
+            <form onSubmit={handleWithdrawCommand} className="space-y-2.5">
+              <p className="text-[11px] text-amber-900 dark:text-amber-200">
+                Requires independent <strong>Chairperson AND Secretary</strong> approval of the exact amount &amp; purpose. Once both approve, the <strong>Trigger *334# Withdrawal</strong> button unlocks below (runs in translucent overlay, stops before manual PIN entry).
+              </p>
+              <input
+                type="number"
+                min={1}
+                step="any"
+                required
+                placeholder="Exact Amount (KES)"
+                value={withdrawAmt}
+                onChange={(e) => setWithdrawAmt(e.target.value)}
+                className="w-full rounded-xl border border-amber-300 dark:border-amber-800/70 bg-white dark:bg-[#121F17] px-3 py-2 text-xs text-[#14231B] dark:text-[#EAF2EC] font-mono-num tabular-nums"
+              />
+              <textarea
+                required
+                rows={2}
+                placeholder="Exact purpose / reason for withdrawal"
+                value={withdrawReason}
+                onChange={(e) => setWithdrawReason(e.target.value)}
+                className="w-full rounded-xl border border-amber-300 dark:border-amber-800/70 bg-white dark:bg-[#121F17] px-3 py-2 text-xs text-[#14231B] dark:text-[#EAF2EC]"
+              />
+              <button
+                type="submit"
+                disabled={busy === 'withdraw'}
+                className="w-full rounded-xl bg-[#A56D0A] hover:bg-[#8E5D08] dark:bg-[#D97706] dark:hover:bg-[#B45309] px-3 py-2 text-xs font-semibold text-white disabled:opacity-50 cursor-pointer"
+              >
+                Submit Withdrawal Approval Request
+              </button>
+            </form>
+
+            {treasuryCommands.some((c) => c.commandType === 'WITHDRAW_FROM_MSHWARI' && (c.status === 'APPROVED' || c.status === 'AWAITING_APPROVAL')) && (
+              <div className="space-y-2 border-t border-amber-200 dark:border-amber-800/70 pt-3">
+                <div className="text-[11px] font-bold uppercase tracking-wide text-amber-900 dark:text-amber-200">
+                  Withdrawal Requests &amp; *334# Launch
+                </div>
+                {treasuryCommands
+                  .filter(
+                    (c) =>
+                      c.commandType === 'WITHDRAW_FROM_MSHWARI' &&
+                      (c.status === 'APPROVED' || c.status === 'AWAITING_APPROVAL')
+                  )
+                  .map((cmd) => {
+                    const bothApproved =
+                      cmd.status === 'APPROVED' &&
+                      cmd.chairpersonDecision?.status === 'approved' &&
+                      cmd.secretaryDecision?.status === 'approved' &&
+                      cmd.chairpersonDecision.uid !== cmd.secretaryDecision.uid;
+                    const launchUri = bothApproved
+                      ? buildAlliesTreasurerCommandUri({
+                          commandId: cmd.commandId,
+                          commandType: 'WITHDRAW_FROM_MSHWARI',
+                          amountKes: cmd.amountKes,
+                          purpose: cmd.purpose,
+                          authorizationId: cmd.authorizationId,
+                          mode: 'background',
+                        })
+                      : '';
+                    return (
+                      <div
+                        key={cmd.commandId}
+                        className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-white dark:bg-[#121F17] p-3 text-xs space-y-2"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div>
+                            <span className="font-mono font-bold text-[#14231B] dark:text-[#EAF2EC]">
+                              {cmd.commandId}
+                            </span>{' '}
+                            •{' '}
+                            <strong className="font-mono-num tabular-nums text-[#0E6B38] dark:text-[#6EE7A0]">
+                              {formatKes(cmd.amountKes)}
+                            </strong>
+                            <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                              Reason: {cmd.purpose}
+                            </div>
+                            <div className="mt-1 text-[10px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                              Chairperson: <strong>{cmd.chairpersonDecision?.status || 'pending'}</strong> · Secretary:{' '}
+                              <strong>{cmd.secretaryDecision?.status || 'pending'}</strong>
+                            </div>
+                          </div>
+                          <span
+                            className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                              bothApproved
+                                ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-[#0E6B38] dark:text-[#6EE7A0]'
+                                : 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-[#A56D0A] dark:text-[#FBBF24]'
+                            }`}
+                          >
+                            {bothApproved ? 'APPROVED — READY' : 'LOCKED (AWAITING BOTH)'}
+                          </span>
+                        </div>
+                        {bothApproved ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLastCommandLaunch({
+                                commandId: cmd.commandId,
+                                label: `Withdraw ${formatKes(cmd.amountKes)} from M-Shwari`,
+                                uri: launchUri,
+                              });
+                              launchAlliesTreasurerApp(launchUri);
+                              showToast(
+                                'success',
+                                `Allies Treasurer (*334# -> 4,2,1,2,${Math.round(cmd.amountKes)},1) triggered in translucent overlay for manual PIN entry.`
+                              );
+                            }}
+                            className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0E6B38] hover:bg-[#0B572D] px-3 py-2 text-xs font-semibold text-white cursor-pointer"
+                          >
+                            <Smartphone className="h-3.5 w-3.5" />
+                            <span>Trigger *334# Withdrawal (Approved)</span>
+                          </button>
+                        ) : (
+                          <div className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                            Locked until both Chairperson and Secretary tap Approve.
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
+          </div>
         )}
       </div>
 
@@ -1790,6 +1924,7 @@ export const TreasuryManagementPanel: React.FC<TreasuryManagementPanelProps> = (
                   ['mpesa', `M-Pesa (${ledgerBuckets.mpesaMovements.length})`],
                   ['mshwari', `M-Shwari (${ledgerBuckets.mshwariMovements.length})`],
                   ['savings', `Member Savings (${ledgerBuckets.memberSavingsMovements.length})`],
+                  ['growth', `Group Growth (${groupGrowthMovements.length})`],
                   ['loans', `Loan Disbursements (${ledgerBuckets.loanDisbursementMovements.length})`],
                   ['refunds', `Refunds (${ledgerBuckets.refundMovements.length})`],
                   ['other', `Other (${ledgerBuckets.otherMovements.length})`],

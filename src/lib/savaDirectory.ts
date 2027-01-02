@@ -142,7 +142,7 @@ export function buildResolvedSupportContacts(
   };
 }
 
-export const SAVA_AVATAR_URL = '/assets/aistudio/WA_1798576254245_47abe03f.jpg';
+export const SAVA_AVATAR_URL = '/sava-avatar.jpg';
 
 /**
  * Removes accidental mentions of underlying model/vendor branding from SAVA UI text.

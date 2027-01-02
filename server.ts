@@ -16,6 +16,25 @@ const isProduction = process.env.NODE_ENV === 'production';
 const ALLOWED_SAVA_MODELS = new Set(['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen']);
 let hydrogenCooldownUntil = 0;
 
+let cachedAudioAi: GoogleGenAI | null = null;
+let cachedAudioAiKey = '';
+function getAudioAiClient(apiKey: string): GoogleGenAI {
+  if (cachedAudioAi && cachedAudioAiKey === apiKey) {
+    return cachedAudioAi;
+  }
+  cachedAudioAiKey = apiKey;
+  cachedAudioAi = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+  return cachedAudioAi;
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', true);
@@ -26,6 +45,65 @@ async function startServer() {
   app.use('/api/ussd', createUssdRouter());
   app.use('/api/sava', connectCorsMiddleware);
   app.use(express.json({ limit: '10mb' }));
+
+  app.post('/api/sava/transcribe', async (req, res) => {
+    const apiKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || '')
+      .replace(/^['"\s]+|['"\s]+$/g, '')
+      .trim();
+    if (!apiKey) {
+      res.status(503).json({
+        error: 'Voice transcription service is temporarily unavailable.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      audioBase64?: string;
+      mimeType?: string;
+      languageHint?: string;
+    };
+    const rawBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    const cleanBase64 = rawBase64.replace(/^data:[^;]+;base64,/i, '');
+    if (!cleanBase64 || cleanBase64.length < 32) {
+      res.status(400).json({ error: 'Audio clip is empty or invalid.' });
+      return;
+    }
+
+    const rawMime = typeof body.mimeType === 'string' ? body.mimeType.split(';')[0].trim().toLowerCase() : '';
+    const cleanMime =
+      rawMime === 'audio/mp3' ||
+      rawMime === 'audio/mpeg' ||
+      rawMime === 'audio/wav' ||
+      rawMime === 'audio/ogg' ||
+      rawMime === 'audio/mp4' ||
+      rawMime === 'audio/webm'
+        ? rawMime
+        : 'audio/webm';
+
+    try {
+      const audioAi = getAudioAiClient(apiKey);
+      const interaction = await audioAi.interactions.create({
+        model: 'gemini-3.5-transcribe',
+        input: [
+          {
+            type: 'audio',
+            data: cleanBase64,
+            mime_type: cleanMime,
+          },
+          {
+            type: 'text',
+            text: 'Transcribe this spoken user message accurately in English or Kiswahili. Return only the spoken words with no extra commentary.',
+          },
+        ],
+        store: false,
+      });
+      const text = typeof interaction.output_text === 'string' ? interaction.output_text.trim() : '';
+      res.json({ text });
+    } catch (err: unknown) {
+      console.error('[SAVA /api/sava/transcribe error]', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Unable to transcribe audio clip right now.' });
+    }
+  });
 
   app.post('/api/sava/generate', async (req, res) => {
     const apiKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || '')

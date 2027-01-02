@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, query, where } from 'firebase/firestore';
 import {
   AlertTriangle,
   BookOpen,
@@ -43,6 +43,7 @@ import type {
   MeetingRecord,
   MeetingResponseRecord,
   MinutesRecord,
+  StoredAgendaRecord,
   UserAccount,
 } from '../../types/portal';
 import {
@@ -69,9 +70,15 @@ import {
 } from '../../lib/connectService';
 import { getTodayNairobiIso } from '../../lib/accounting';
 import {
+  APPROVED_2027_MEETINGS,
   buildUpcomingAgendasCatalog,
-  getApproved2027MeetingByDate,
 } from '../../lib/fortnightly2027Calendar';
+import {
+  deleteStoredAgenda,
+  mergeStoredAgendasWithDefaults,
+  saveStoredAgenda,
+  type MergedStoredAgenda,
+} from '../../lib/agendaService';
 import { ConnectLiveRoom } from './ConnectLiveRoom';
 import { ConnectSavaMinutesModal } from './ConnectSavaMinutesModal';
 
@@ -93,6 +100,7 @@ interface ConnectWorkspaceProps {
   governanceMinutes?: MinutesRecord[];
   attendanceRecords?: AttendanceCheckInRecord[];
   meetingResponses?: MeetingResponseRecord[];
+  storedAgendas?: StoredAgendaRecord[];
   initialMeetingId?: string | null;
   onClearInitialMeetingId?: () => void;
   focusSubTab?: { tab?: ConnectSubTab; tick: number } | null;
@@ -105,11 +113,13 @@ export function ConnectWorkspace({
   governanceMinutes = [],
   attendanceRecords = [],
   meetingResponses = [],
+  storedAgendas = [],
   initialMeetingId = null,
   onClearInitialMeetingId,
   focusSubTab = null,
 }: ConnectWorkspaceProps) {
   const canCreateMeetings = ['chairperson', 'secretary', 'admin'].includes(currentUser.role);
+  const canEditAgendas = ['secretary', 'admin'].includes(currentUser.role);
   const canDeleteRecordings = ['chairperson', 'admin'].includes(currentUser.role);
   const isOfficer = ['chairperson', 'secretary', 'treasurer', 'assistant_treasurer', 'admin'].includes(
     currentUser.role
@@ -154,6 +164,20 @@ export function ConnectWorkspace({
   // Incoming Agendas Browser & Search
   const [agendaSearch, setAgendaSearch] = useState('');
   const [agendaSourceFilter, setAgendaSourceFilter] = useState<'all' | 'scheduled' | 'roadmap'>('all');
+  const [editingAgenda, setEditingAgenda] = useState<{
+    agendaId?: string;
+    meetingNumber: string;
+    date: string;
+    startEatTime: string;
+    title: string;
+    phaseLabel: string;
+    pointsText: string;
+    expectedDecisionOutput: string;
+    isCustom: boolean;
+  } | null>(null);
+  const [agendaBusy, setAgendaBusy] = useState(false);
+  const [directLookupMeeting, setDirectLookupMeeting] = useState<ConnectMeetingRecord | null>(null);
+  const [directLookupNotFound, setDirectLookupNotFound] = useState(false);
 
   // Recording Playback & Delete
   const [playbackMedia, setPlaybackMedia] = useState<{
@@ -364,10 +388,46 @@ export function ConnectWorkspace({
     onClearInitialMeetingId?.();
   }, [initialMeetingId, onClearInitialMeetingId]);
 
-  const activeMeeting = useMemo(
-    () => meetings.find((m) => m.meetingId === activeMeetingId) || null,
-    [activeMeetingId, meetings]
-  );
+  const activeMeeting = useMemo(() => {
+    const found = meetings.find((m) => m.meetingId === activeMeetingId);
+    if (found) return found;
+    if (directLookupMeeting && directLookupMeeting.meetingId === activeMeetingId) {
+      return directLookupMeeting;
+    }
+    return null;
+  }, [activeMeetingId, directLookupMeeting, meetings]);
+
+  // Direct Firestore lookup fallback when opening a /meeting/{id} deep link before snapshot settles
+  useEffect(() => {
+    if (!activeMeetingId) {
+      setDirectLookupMeeting(null);
+      setDirectLookupNotFound(false);
+      return;
+    }
+    if (meetings.some((m) => m.meetingId === activeMeetingId)) {
+      setDirectLookupNotFound(false);
+      return;
+    }
+    let cancelled = false;
+    setDirectLookupNotFound(false);
+    void getDoc(doc(db, 'connectMeetings', activeMeetingId))
+      .then((snap) => {
+        if (cancelled) return;
+        if (snap.exists()) {
+          setDirectLookupMeeting({ id: snap.id, ...(snap.data() as ConnectMeetingRecord) });
+          setDirectLookupNotFound(false);
+        } else {
+          setDirectLookupMeeting(null);
+          setDirectLookupNotFound(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDirectLookupNotFound(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeMeetingId, meetings]);
 
   const classifiedByMeetingId = useMemo(() => {
     const map = new Map<string, ReturnType<typeof classifyConnectMeetingForDashboard>>();
@@ -420,6 +480,19 @@ export function ConnectWorkspace({
     return counts;
   }, [classifiedByMeetingId]);
 
+  const mergedAgendas = useMemo<MergedStoredAgenda[]>(
+    () => mergeStoredAgendasWithDefaults(APPROVED_2027_MEETINGS, storedAgendas),
+    [storedAgendas]
+  );
+
+  const mergedAgendaByDate = useMemo(() => {
+    const map = new Map<string, MergedStoredAgenda>();
+    for (const slot of mergedAgendas) {
+      if (!map.has(slot.date)) map.set(slot.date, slot);
+    }
+    return map;
+  }, [mergedAgendas]);
+
   const upcomingAgendasList = useMemo(
     () =>
       buildUpcomingAgendasCatalog({
@@ -428,14 +501,68 @@ export function ConnectWorkspace({
         sourceFilter: agendaSourceFilter,
         connectMeetings: [...liveMeetings, ...upcomingMeetings],
         governanceMeetings,
+        storedAgendaSlots: mergedAgendas,
       }),
-    [agendaSearch, agendaSourceFilter, governanceMeetings, liveMeetings, upcomingMeetings]
+    [agendaSearch, agendaSourceFilter, governanceMeetings, liveMeetings, mergedAgendas, upcomingMeetings]
   );
 
   const selectedDateRoadmapSlot = useMemo(
-    () => getApproved2027MeetingByDate(schedDate),
-    [schedDate]
+    () => mergedAgendaByDate.get(schedDate) || null,
+    [mergedAgendaByDate, schedDate]
   );
+
+  const handleSaveStoredAgendaInConnect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingAgenda || !canEditAgendas) return;
+    setAgendaBusy(true);
+    setStatusError('');
+    try {
+      const points = editingAgenda.pointsText
+        .split('\n')
+        .map((line) => line.replace(/^\s*\d+[.)]\s*/, '').trim())
+        .filter(Boolean);
+      await saveStoredAgenda({
+        actor: currentUser,
+        agendaId: editingAgenda.agendaId,
+        meetingNumber: editingAgenda.meetingNumber,
+        date: editingAgenda.date,
+        startEatTime: editingAgenda.startEatTime,
+        title: editingAgenda.title,
+        phaseLabel: editingAgenda.phaseLabel,
+        agendaPoints: points,
+        expectedDecisionOutput: editingAgenda.expectedDecisionOutput,
+        isCustom: editingAgenda.isCustom,
+      });
+      setToast(
+        editingAgenda.isCustom
+          ? `Added stored agenda "${editingAgenda.title}" (${editingAgenda.date}).`
+          : `Saved edits to ${editingAgenda.meetingNumber} (${editingAgenda.date}).`
+      );
+      setEditingAgenda(null);
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : 'Unable to save stored agenda.');
+    } finally {
+      setAgendaBusy(false);
+    }
+  };
+
+  const handleDeleteOrResetAgendaInConnect = async (slot: MergedStoredAgenda) => {
+    if (!canEditAgendas) return;
+    setAgendaBusy(true);
+    setStatusError('');
+    try {
+      await deleteStoredAgenda(slot.agendaId, currentUser);
+      setToast(
+        slot.isCustom
+          ? `Deleted custom/emergency agenda "${slot.title}".`
+          : `Restored built-in default agenda for ${slot.meetingNumber}.`
+      );
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : 'Unable to update stored agenda.');
+    } finally {
+      setAgendaBusy(false);
+    }
+  };
 
   const handleCreateMeeting = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -470,9 +597,9 @@ export function ConnectWorkspace({
     setStatusError('');
     const target = meetings.find((m) => m.meetingId === meetingId);
     if (!target) {
-      const msg = 'Meeting ID not found in active Success Allies meetings.';
-      setJoinError(msg);
-      setStatusError(msg);
+      // Allow direct lookup fallback for freshly created rooms not yet in the snapshot
+      setActiveMeetingId(meetingId);
+      setSubTab('room');
       return;
     }
     const nowNow = Date.now();
@@ -623,7 +750,7 @@ export function ConnectWorkspace({
 
   const navButtons: Array<{ key: ConnectSubTab; label: string; icon: typeof Video; visible: boolean }> = [
     { key: 'dashboard', label: 'Dashboard', icon: Video, visible: true },
-    { key: 'agendas', label: '33 Meeting Agendas', icon: BookOpen, visible: true },
+    { key: 'agendas', label: `${mergedAgendas.length} Meeting Agendas`, icon: BookOpen, visible: true },
     { key: 'schedule', label: 'Schedule Meeting', icon: PlusCircle, visible: canCreateMeetings },
     { key: 'join', label: 'Join Meeting', icon: Link2, visible: true },
     { key: 'room', label: 'Live Room', icon: MonitorCheck, visible: true },
@@ -796,11 +923,11 @@ export function ConnectWorkspace({
               className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] hover:border-[#0E6B38] dark:hover:border-[#6EE7A0] rounded-xl p-4 text-left transition-colors cursor-pointer group"
             >
               <div className="text-[11px] font-semibold text-[#0E6B38] dark:text-[#6EE7A0] flex items-center justify-between">
-                <span>33 Stored Agendas</span>
+                <span>Stored Agendas</span>
                 <BookOpen className="w-3.5 h-3.5 opacity-70 group-hover:opacity-100" />
               </div>
               <div className="font-display font-bold text-2xl text-[#14231B] dark:text-[#EAF2EC] mt-1 font-mono-num">
-                33
+                {mergedAgendas.length}
               </div>
             </button>
           </div>
@@ -1009,16 +1136,62 @@ export function ConnectWorkspace({
             <div className="space-y-1">
               <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#0E6B38] dark:text-[#6EE7A0]">
                 <BookOpen className="w-3.5 h-3.5" />
-                Stored Fortnightly Agendas (From 4 Jan 2027 · 33 Sittings Verified)
+                Stored Agendas ({mergedAgendas.length} Total · {APPROVED_2027_MEETINGS.length} Built-In + {Math.max(0, mergedAgendas.length - APPROVED_2027_MEETINGS.length)} Custom)
               </div>
               <h3 className="font-display font-bold text-base text-[#14231B] dark:text-[#EAF2EC]">
                 Incoming Meeting Agendas &amp; SAVA Agenda Memory
               </h3>
               <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
-                All 33 sequenced fortnightly agendas starting <strong>2027-01-04 (SA-2027-01)</strong> are stored on the portal. SAVA automatically loads the matching date&apos;s agenda during live meeting recording.
+                All fortnightly agendas starting <strong>2027-01-04 (SA-2027-01)</strong> are stored on the portal. Secretary &amp; Admin can edit any stored agenda or add an emergency agenda anytime.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {canEditAgendas && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const today = getTodayNairobiIso();
+                      setEditingAgenda({
+                        meetingNumber: `SA-EMERG-${today.replace(/-/g, '').slice(2)}`,
+                        date: today,
+                        startEatTime: '21:10 EAT',
+                        title: '',
+                        phaseLabel: 'Emergency Meeting Agenda',
+                        pointsText: 'Opening prayer and attendance\nEmergency matter briefing\nResolution and action items',
+                        expectedDecisionOutput: '',
+                        isCustom: true,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5" />
+                    + Emergency Agenda
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const customNum = Math.max(
+                        1,
+                        mergedAgendas.length - APPROVED_2027_MEETINGS.length + 1
+                      );
+                      setEditingAgenda({
+                        meetingNumber: `SA-CUST-${String(customNum).padStart(2, '0')}`,
+                        date: getTodayNairobiIso(),
+                        startEatTime: '21:10 EAT',
+                        title: '',
+                        phaseLabel: 'Custom Secretary Agenda',
+                        pointsText: '',
+                        expectedDecisionOutput: '',
+                        isCustom: true,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#0E6B38] text-[#0E6B38] dark:text-[#6EE7A0] text-xs font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer"
+                  >
+                    + Add Agenda
+                  </button>
+                </>
+              )}
               {(['all', 'scheduled', 'roadmap'] as const).map((mode) => (
                 <button
                   key={mode}
@@ -1034,11 +1207,156 @@ export function ConnectWorkspace({
                     ? 'All Incoming'
                     : mode === 'scheduled'
                       ? 'Scheduled Rooms'
-                      : '2027–2028 Roadmap (33)'}
+                      : `Stored Library (${mergedAgendas.length})`}
                 </button>
               ))}
             </div>
           </div>
+
+          {canEditAgendas && editingAgenda && (
+            <form
+              onSubmit={(e) => void handleSaveStoredAgendaInConnect(e)}
+              className="rounded-xl border-2 border-[#0E6B38]/40 bg-emerald-50/40 dark:bg-emerald-950/20 p-4 space-y-3 text-xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="font-display font-bold text-sm text-[#14231B] dark:text-[#EAF2EC]">
+                  {editingAgenda.isCustom
+                    ? 'Add Emergency / Custom Stored Agenda'
+                    : `Edit Stored Agenda — ${editingAgenda.meetingNumber}`}
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => setEditingAgenda(null)}
+                  className="text-xs font-semibold text-[#4B5E52] hover:underline cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <label className="space-y-1">
+                  <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">Meeting Code</span>
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={32}
+                    disabled={!editingAgenda.isCustom}
+                    value={editingAgenda.meetingNumber}
+                    onChange={(e) =>
+                      setEditingAgenda((prev) => prev && { ...prev, meetingNumber: e.target.value })
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018] disabled:opacity-60"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">Date (YYYY-MM-DD)</span>
+                  <input
+                    type="date"
+                    required
+                    value={editingAgenda.date}
+                    onChange={(e) =>
+                      setEditingAgenda((prev) => prev && { ...prev, date: e.target.value })
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018]"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">Start Time (EAT)</span>
+                  <input
+                    type="text"
+                    value={editingAgenda.startEatTime}
+                    onChange={(e) =>
+                      setEditingAgenda((prev) => prev && { ...prev, startEatTime: e.target.value })
+                    }
+                    placeholder="21:10 EAT"
+                    className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018]"
+                  />
+                </label>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">Agenda Title</span>
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={140}
+                    value={editingAgenda.title}
+                    onChange={(e) =>
+                      setEditingAgenda((prev) => prev && { ...prev, title: e.target.value })
+                    }
+                    placeholder="e.g. Emergency Treasury Briefing"
+                    className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018]"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">Phase / Category</span>
+                  <input
+                    type="text"
+                    maxLength={100}
+                    value={editingAgenda.phaseLabel}
+                    onChange={(e) =>
+                      setEditingAgenda((prev) => prev && { ...prev, phaseLabel: e.target.value })
+                    }
+                    placeholder="Emergency Meeting Agenda"
+                    className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018]"
+                  />
+                </label>
+              </div>
+              <label className="block space-y-1">
+                <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                  Agenda Items (one per line)
+                </span>
+                <textarea
+                  rows={4}
+                  required
+                  value={editingAgenda.pointsText}
+                  onChange={(e) =>
+                    setEditingAgenda((prev) => prev && { ...prev, pointsText: e.target.value })
+                  }
+                  placeholder={'Opening prayer and attendance\nEmergency agenda discussion\nResolution and next steps'}
+                  className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018]"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                  Expected Decision / Output
+                </span>
+                <input
+                  type="text"
+                  maxLength={300}
+                  value={editingAgenda.expectedDecisionOutput}
+                  onChange={(e) =>
+                    setEditingAgenda(
+                      (prev) => prev && { ...prev, expectedDecisionOutput: e.target.value }
+                    )
+                  }
+                  placeholder="Confirm resolution or emergency directive"
+                  className="w-full px-3 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#132018]"
+                />
+              </label>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingAgenda(null)}
+                  className="px-3.5 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] text-xs font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={agendaBusy}
+                  className="px-4 py-2 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {agendaBusy
+                    ? 'Saving...'
+                    : editingAgenda.isCustom
+                      ? 'Save New Agenda'
+                      : 'Save Agenda Changes'}
+                </button>
+              </div>
+            </form>
+          )}
 
           <div className="relative">
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#4B5E52] dark:text-[#9DB0A2]" />
@@ -1057,7 +1375,11 @@ export function ConnectWorkspace({
             </div>
           ) : (
             <div className="space-y-3">
-              {upcomingAgendasList.map((item) => (
+              {upcomingAgendasList.map((item) => {
+                const matchedStored = mergedAgendas.find(
+                  (m) => m.meetingNumber === item.meetingNumber && m.date === item.date
+                );
+                return (
                 <div
                   key={item.key}
                   className="rounded-xl border border-[#DCE5DC] dark:border-[#2A3D30] bg-[#FAFAF8] dark:bg-[#132018] p-4 space-y-2.5 text-xs"
@@ -1071,6 +1393,16 @@ export function ConnectWorkspace({
                         <span className="px-2 py-0.5 rounded border border-[#DCE5DC] dark:border-[#2A3D30] text-[#4B5E52] dark:text-[#9DB0A2] font-semibold text-[10px]">
                           {item.sourceLabel}
                         </span>
+                        {matchedStored?.isCustom && (
+                          <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 font-bold text-[10px]">
+                            Custom / Emergency
+                          </span>
+                        )}
+                        {matchedStored?.isModified && !matchedStored?.isCustom && (
+                          <span className="px-2 py-0.5 rounded bg-sky-100 dark:bg-sky-900/40 text-sky-800 dark:text-sky-300 font-bold text-[10px]">
+                            Edited
+                          </span>
+                        )}
                         {item.date === '2027-01-04' && (
                           <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-[#A56D0A] dark:text-[#FBBF24] font-bold text-[10px]">
                             2027 Kickoff Sitting
@@ -1088,23 +1420,59 @@ export function ConnectWorkspace({
                       </div>
                     </div>
 
-                    {canCreateMeetings && item.source === 'stored_2027_roadmap' && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSchedTitle(item.title);
-                          setSchedDate(item.date);
-                          setSchedTime('21:10');
-                          setSchedAgenda(item.agendaText);
-                          setSubTab('schedule');
-                          setToast(`Loaded agenda ${item.meetingNumber} (${item.date}) into Schedule Meeting.`);
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-[11px] font-semibold shrink-0 cursor-pointer"
-                      >
-                        <PlusCircle className="w-3.5 h-3.5" />
-                        Schedule Room with This Agenda
-                      </button>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {canEditAgendas && matchedStored && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingAgenda({
+                                agendaId: matchedStored.agendaId,
+                                meetingNumber: matchedStored.meetingNumber,
+                                date: matchedStored.date,
+                                startEatTime: matchedStored.startEatTime,
+                                title: matchedStored.title,
+                                phaseLabel: matchedStored.phaseLabel,
+                                pointsText: matchedStored.agendaPoints.join('\n'),
+                                expectedDecisionOutput: matchedStored.expectedDecisionOutput,
+                                isCustom: matchedStored.isCustom,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#18271D] text-[#14231B] dark:text-[#EAF2EC] text-[11px] font-semibold hover:bg-slate-50 cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                          {(matchedStored.isModified || matchedStored.isCustom) && (
+                            <button
+                              type="button"
+                              disabled={agendaBusy}
+                              onClick={() => void handleDeleteOrResetAgendaInConnect(matchedStored)}
+                              className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border border-rose-200 text-rose-700 dark:text-rose-300 bg-white dark:bg-[#18271D] text-[11px] font-semibold hover:bg-rose-50 cursor-pointer"
+                            >
+                              {matchedStored.isCustom ? 'Delete' : 'Reset'}
+                            </button>
+                          )}
+                        </>
+                      )}
+                      {canCreateMeetings && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSchedTitle(item.title);
+                            setSchedDate(item.date);
+                            const hhmm = item.startTimeEat.match(/(\d{1,2}:\d{2})/)?.[1] || '21:10';
+                            setSchedTime(hhmm);
+                            setSchedAgenda(item.agendaText);
+                            setSubTab('schedule');
+                            setToast(`Loaded agenda ${item.meetingNumber} (${item.date}) into Schedule Meeting.`);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+                        >
+                          <PlusCircle className="w-3.5 h-3.5" />
+                          Schedule Room
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {item.agendaPoints.length > 0 ? (
@@ -1125,7 +1493,8 @@ export function ConnectWorkspace({
                     </div>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1216,7 +1585,7 @@ export function ConnectWorkspace({
                   onChange={(e) => {
                     const nextDate = e.target.value;
                     setSchedDate(nextDate);
-                    const match = getApproved2027MeetingByDate(nextDate);
+                    const match = mergedAgendaByDate.get(nextDate);
                     if (match && !schedAgenda.trim()) {
                       setSchedAgenda(match.defaultAgenda);
                       if (!schedTitle.trim()) setSchedTitle(match.title);
@@ -1315,9 +1684,16 @@ export function ConnectWorkspace({
               <div className="font-bold text-[#0E6B38] dark:text-[#6EE7A0]">
                 Secure Meeting Ready: {lastCreatedMeeting.title}
               </div>
-              <div className="p-2.5 rounded-lg bg-white dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] font-mono text-[11px] break-all">
+              <a
+                href={lastCreatedMeeting.joinUrl}
+                onClick={(e) => {
+                  e.preventDefault();
+                  handleOpenMeetingRoom(lastCreatedMeeting.meetingId);
+                }}
+                className="block p-2.5 rounded-lg bg-white dark:bg-[#132018] border border-[#DCE5DC] dark:border-[#2A3D30] font-mono text-[11px] text-[#0E6B38] dark:text-[#6EE7A0] underline break-all hover:opacity-80"
+              >
                 {lastCreatedMeeting.joinUrl}
-              </div>
+              </a>
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
@@ -1482,11 +1858,17 @@ export function ConnectWorkspace({
             </div>
             <div className="space-y-1">
               <h3 className="font-display font-bold text-base text-[#14231B] dark:text-[#EAF2EC]">
-                {activeMeetingId ? 'Looking Up Meeting Room...' : 'No Live Meeting Room Selected Yet'}
+                {activeMeetingId
+                  ? directLookupNotFound
+                    ? 'Meeting Not Found or Unavailable'
+                    : 'Looking Up Meeting Room...'
+                  : 'No Live Meeting Room Selected Yet'}
               </h3>
               <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">
                 {activeMeetingId
-                  ? `Checking active meetings for ID "${activeMeetingId}". If it has ended or does not exist, pick another meeting below.`
+                  ? directLookupNotFound
+                    ? `No meeting with ID "${activeMeetingId}" was found. It may have been entered incorrectly — pick an available meeting below or verify the link.`
+                    : `Checking active meetings for ID "${activeMeetingId}". If it has ended or does not exist, pick another meeting below.`
                   : 'Create a new meeting or pick an active/scheduled meeting below to enter the video conference room.'}
               </p>
             </div>

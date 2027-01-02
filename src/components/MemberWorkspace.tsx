@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { filterCountedApprovedMembers } from '../lib/memberVisibility';
+import { LinkifiedNoticeText, NoticeMeetingLinkBar } from './LinkifiedNoticeText';
 import {
   ArrowUpCircle,
   Bell,
@@ -195,9 +196,11 @@ interface MemberWorkspaceProps {
   onChangeSubTab: (tab: 'overview' | 'statement' | 'receipts' | 'loans' | 'minutes') => void;
   onOpenProfile?: () => void;
   onOpenLoanCalculator?: () => void;
+  onJoinConnectMeeting?: (meetingId: string) => void;
   reversalRequests?: ReversalRequestRecord[];
   disbursementItems?: DisbursementItemRecord[];
   memberPhone?: string;
+  payoutPhoneConfirmation?: import('../types/portal').PayoutPhoneConfirmationRecord | null;
   payFocusTick?: number;
 }
 
@@ -206,6 +209,7 @@ const PAYMENT_CATEGORY_LABELS: Record<PaymentCategory, string> = {
   fine: 'Fines / Penalties',
   loan_repayment: 'Loan Repayment',
   other: 'Other Approved Payment',
+  growth: 'Growth Fund (Group Growth)',
 };
 
 const PAYMENT_STATUS_META: Record<
@@ -270,9 +274,11 @@ export function MemberWorkspace({
   onChangeSubTab,
   onOpenProfile,
   onOpenLoanCalculator,
+  onJoinConnectMeeting,
   reversalRequests = [],
   disbursementItems = [],
   memberPhone = '',
+  payoutPhoneConfirmation = null,
   payFocusTick = 0,
 }: MemberWorkspaceProps) {
   const [paySectionHighlighted, setPaySectionHighlighted] = useState(false);
@@ -358,6 +364,7 @@ export function MemberWorkspace({
   const [payErr, setPayErr] = useState('');
   const [payMsg, setPayMsg] = useState('');
   const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
+  const [confirmedPayUriByReqId, setConfirmedPayUriByReqId] = useState<Record<string, string>>({});
   const [dismissedBannerReqId, setDismissedBannerReqId] = useState<string | null>(null);
   const [mpesaCodeDraft, setMpesaCodeDraft] = useState('');
   const timedOutMarkedRef = useRef<Set<string>>(new Set());
@@ -991,7 +998,9 @@ export function MemberWorkspace({
           ? 'penalty_income'
           : payCategory === 'loan_repayment'
             ? 'loan_repayment'
-            : payOtherFund;
+            : payCategory === 'growth'
+              ? 'group_growth'
+              : payOtherFund;
     const canLaunchDirectly =
       validAmount &&
       Boolean(officialTreasurerPhone) &&
@@ -1060,6 +1069,8 @@ export function MemberWorkspace({
     if (payCategory === 'contribution') return 'Weekly Contribution';
     if (payCategory === 'fine') return payFineType;
     if (payCategory === 'loan_repayment') return payLoanType;
+    if (payCategory === 'growth') return 'Group Growth Fund';
+    if (payCategory === 'other') return 'Other Approved Group Payment';
     return undefined;
   }, [payCategory, payFineType, payLoanType]);
 
@@ -1111,6 +1122,10 @@ export function MemberWorkspace({
         setPayAmount('');
         setPayNotes('Loan repayment');
       }
+    } else if (category === 'growth') {
+      setPayLoanId('');
+      setPayAmount('');
+      setPayNotes('Group Growth Fund contribution (100% Group Growth)');
     } else {
       setPayLoanId('');
       setPayAmount('');
@@ -1128,54 +1143,42 @@ export function MemberWorkspace({
   };
 
   const handleQuickWeeklyTrigger = async (e?: React.MouseEvent) => {
+    e?.preventDefault();
     if (!officialTreasurerPhone) {
-      e?.preventDefault();
       openPaymentModal('contribution');
       return;
     }
     if (quickWeeklyPaymentMeta.awaitingRequest?.id) {
-      e?.preventDefault();
       openExistingRequestModal(quickWeeklyPaymentMeta.awaitingRequest);
       setPayMsg(
         `Request ${quickWeeklyPaymentMeta.awaitingRequest.id} is already awaiting Treasurer verification.`
       );
       return;
     }
+    if (payBusy) return;
 
     const reqId = quickWeeklyPaymentMeta.reqId;
     const num = quickWeeklyPaymentMeta.weeklyAmt;
     const startedAtMs = Date.now();
     const createdIso = quickWeeklyCreatedIso || new Date(startedAtMs).toISOString();
     setWasBackgroundedDuringPay(false);
-    saveActivePaymentSession({
-      memberUid: currentUser.uid,
-      requestId: reqId,
-      startedAtMs,
-      createdAtIso: createdIso,
-      activeSubTab,
-      wasBackgrounded: false,
-    });
-    // Keep the clicked <a href="allymember://..."> mounted and unobstructed until
-    // Android Chrome / PWA finishes dispatching the custom-scheme Intent.
-    markExternalAppLaunchWindow(600_000);
-    window.setTimeout(() => {
-      setLocalPayStartByReqId((prev) => ({
-        ...prev,
-        [reqId]: prev[reqId] || startedAtMs,
-      }));
-      setPayNowMs(startedAtMs);
-      setPayCategory('contribution');
-      setPayAmount(String(num));
-      setPayNotes(
-        `Weekly contribution (${groupConfig.growthPercentage}% growth / ${groupConfig.savingsPercentage}% savings)`
-      );
-      setPayConfirmed(true);
-      setPayErr('');
-      setActiveRequestId(reqId);
-      setMpesaCodeDraft('');
-      setPayModalOpen(true);
-      setPayBusy(true);
-    }, 250);
+    setLocalPayStartByReqId((prev) => ({
+      ...prev,
+      [reqId]: prev[reqId] || startedAtMs,
+    }));
+    setPayNowMs(startedAtMs);
+    setPayCategory('contribution');
+    setPayAmount(String(num));
+    setPayNotes(
+      `Weekly contribution (${groupConfig.growthPercentage}% growth / ${groupConfig.savingsPercentage}% savings)`
+    );
+    setPayConfirmed(true);
+    setPayErr('');
+    setPayMsg('Saving payment request to Firestore before launching AllyMember (*334#)...');
+    setActiveRequestId(reqId);
+    setMpesaCodeDraft('');
+    setPayModalOpen(true);
+    setPayBusy(true);
 
     try {
       const { requestId, reusedExisting } = await createPaymentRequest({
@@ -1197,7 +1200,27 @@ export function MemberWorkspace({
         existingRequests: myPaymentRequests,
         customRequestId: reqId,
       });
+      const confirmedUri = buildAllyMemberPayUri({
+        requestId,
+        category: 'contribution',
+        targetFund: '25_75_split',
+        amountKes: num,
+        simSlot: 0,
+        treasurerPhone: officialTreasurerPhone,
+        treasurerName: officialTreasurerName,
+        memberUid: currentUser.uid,
+        memberCode: currentUser.memberCode,
+        memberName: currentUser.displayName,
+        mode: 'background',
+        createdAtIso: createdIso,
+        provider: activePaymentProvider.id,
+      });
+      setConfirmedPayUriByReqId((prev) => ({ ...prev, [requestId]: confirmedUri }));
       setActiveRequestId(requestId);
+      setLocalPayStartByReqId((prev) => ({
+        ...prev,
+        [requestId]: prev[requestId] || startedAtMs,
+      }));
       saveActivePaymentSession({
         memberUid: currentUser.uid,
         requestId,
@@ -1210,13 +1233,19 @@ export function MemberWorkspace({
       setQuickWeeklyCreatedIso(new Date().toISOString());
       setPayMsg(
         reusedExisting
-          ? `${PAYMENT_PREPARING_MESSAGE} Request ${requestId} is live for AllyMember (*334# · ${formatKes(num)} to ${officialTreasurerPhone}).`
-          : `${PAYMENT_PREPARING_MESSAGE} AllyMember *334# triggered for ${formatKes(num)} to ${officialTreasurerPhone}. Complete the Safaricom M-Pesa PIN prompt when it appears.`
+          ? `${PAYMENT_PREPARING_MESSAGE} Request ${requestId} is saved in Firestore and live for AllyMember (*334# · ${formatKes(num)} to ${officialTreasurerPhone}).`
+          : `${PAYMENT_PREPARING_MESSAGE} Saved in Firestore (${requestId}) and launching AllyMember *334# for ${formatKes(num)} to ${officialTreasurerPhone}. Complete the Safaricom M-Pesa PIN prompt when it appears.`
       );
+      markExternalAppLaunchWindow(600_000);
+      launchAllyMemberApp(confirmedUri);
     } catch (err) {
+      setActiveRequestId(null);
+      setQuickWeeklyReqId(generatePaymentRequestId());
+      setQuickWeeklyCreatedIso(new Date().toISOString());
       setPayErr(err instanceof Error ? err.message : 'Unable to initiate payment request.');
+      setPayMsg('');
     } finally {
-      window.setTimeout(() => setPayBusy(false), 260);
+      setPayBusy(false);
     }
   };
 
@@ -1244,6 +1273,7 @@ export function MemberWorkspace({
       );
       return;
     }
+    if (payBusy) return;
 
     const trimmedNotes = payNotes.trim();
     const targetPrefix =
@@ -1261,55 +1291,16 @@ export function MemberWorkspace({
     const preRequestId = modalPayMeta.reqId;
     const startedAtMs = Date.now();
     const createdIso = modalDraftCreatedIso || new Date(startedAtMs).toISOString();
-    const allyUri =
-      modalPayMeta.directUri ||
-      buildAllyMemberPayUri({
-        requestId: preRequestId,
-        category: payCategory,
-        targetFund: modalPayMeta.resolvedTargetFund,
-        amountKes: num,
-        simSlot: paySimSlot,
-        treasurerPhone: officialTreasurerPhone,
-        treasurerName: officialTreasurerName,
-        memberUid: currentUser.uid,
-        memberCode: currentUser.memberCode,
-        memberName: currentUser.displayName,
-        mode: 'background',
-        createdAtIso: createdIso,
-        provider: activePaymentProvider.id,
-      });
 
     setWasBackgroundedDuringPay(false);
-    saveActivePaymentSession({
-      memberUid: currentUser.uid,
-      requestId: preRequestId,
-      startedAtMs,
-      createdAtIso: createdIso,
-      activeSubTab,
-      wasBackgrounded: false,
-    });
-    markExternalAppLaunchWindow(600_000);
-    if (!opts?.skipBrowserLaunch) {
-      launchAllyMemberApp(allyUri);
-    }
-
-    const applyPendingModalState = () => {
-      setLocalPayStartByReqId((prev) => ({
-        ...prev,
-        [preRequestId]: prev[preRequestId] || startedAtMs,
-      }));
-      setPayNowMs(startedAtMs);
-      setActiveRequestId(preRequestId);
-      setPayBusy(true);
-    };
-
-    // Defer unmounting the clicked <a href="allymember://..."> when Android Chrome
-    // is dispatching the native custom-scheme Intent from the anchor tap.
-    if (opts?.skipBrowserLaunch) {
-      window.setTimeout(applyPendingModalState, 250);
-    } else {
-      applyPendingModalState();
-    }
+    setLocalPayStartByReqId((prev) => ({
+      ...prev,
+      [preRequestId]: prev[preRequestId] || startedAtMs,
+    }));
+    setPayNowMs(startedAtMs);
+    setActiveRequestId(preRequestId);
+    setPayMsg('Saving payment request to Firestore before launching AllyMember (*334#)...');
+    setPayBusy(true);
 
     try {
       const { requestId, reusedExisting } = await createPaymentRequest({
@@ -1337,7 +1328,27 @@ export function MemberWorkspace({
         existingRequests: myPaymentRequests,
         customRequestId: preRequestId,
       });
+      const confirmedUri = buildAllyMemberPayUri({
+        requestId,
+        category: payCategory,
+        targetFund: modalPayMeta.resolvedTargetFund,
+        amountKes: num,
+        simSlot: paySimSlot,
+        treasurerPhone: officialTreasurerPhone,
+        treasurerName: officialTreasurerName,
+        memberUid: currentUser.uid,
+        memberCode: currentUser.memberCode,
+        memberName: currentUser.displayName,
+        mode: 'background',
+        createdAtIso: createdIso,
+        provider: activePaymentProvider.id,
+      });
+      setConfirmedPayUriByReqId((prev) => ({ ...prev, [requestId]: confirmedUri }));
       setActiveRequestId(requestId);
+      setLocalPayStartByReqId((prev) => ({
+        ...prev,
+        [requestId]: prev[requestId] || startedAtMs,
+      }));
       saveActivePaymentSession({
         memberUid: currentUser.uid,
         requestId,
@@ -1352,13 +1363,21 @@ export function MemberWorkspace({
       const simText = paySimSlot === 1 ? 'SIM 1' : paySimSlot === 2 ? 'SIM 2' : 'your phone SIM prompt';
       setPayMsg(
         reusedExisting
-          ? `${PAYMENT_PREPARING_MESSAGE} Request ${requestId} is live for AllyMember (${simText} · *334# · ${formatKes(num)} to ${officialTreasurerPhone}).`
-          : `${PAYMENT_PREPARING_MESSAGE} Synced for AllyMember (${simText} · *334# · ${formatKes(num)} to ${officialTreasurerPhone}).`
+          ? `${PAYMENT_PREPARING_MESSAGE} Request ${requestId} is saved in Firestore for AllyMember (${simText} · *334# · ${formatKes(num)} to ${officialTreasurerPhone}).`
+          : `${PAYMENT_PREPARING_MESSAGE} Saved in Firestore (${requestId}) for AllyMember (${simText} · *334# · ${formatKes(num)} to ${officialTreasurerPhone}).`
       );
+      if (!opts?.skipBrowserLaunch) {
+        markExternalAppLaunchWindow(600_000);
+        launchAllyMemberApp(confirmedUri);
+      }
     } catch (err) {
+      setActiveRequestId(null);
+      setModalDraftReqId(generatePaymentRequestId());
+      setModalDraftCreatedIso(new Date().toISOString());
       setPayErr(err instanceof Error ? err.message : 'Unable to initiate payment request.');
+      setPayMsg('');
     } finally {
-      window.setTimeout(() => setPayBusy(false), opts?.skipBrowserLaunch ? 260 : 0);
+      setPayBusy(false);
     }
   };
 
@@ -1851,6 +1870,7 @@ export function MemberWorkspace({
           <MemberFinancialStatusPanel
             currentUser={currentUser}
             memberPhone={memberPhone}
+            payoutPhoneConfirmation={payoutPhoneConfirmation}
             contributions={contributions}
             transactions={transactions}
             loans={loans}
@@ -2003,6 +2023,8 @@ export function MemberWorkspace({
                 {quickWeeklyPaymentMeta.directUri ? (
                   <a
                     href={quickWeeklyPaymentMeta.directUri}
+                    target="_top"
+                    rel="noopener"
                     onClick={(e) => {
                       void handleQuickWeeklyTrigger(e);
                     }}
@@ -2258,6 +2280,11 @@ export function MemberWorkspace({
                   Initiate a payment request to {officialTreasurerName} ({officialTreasurerPhone}),
                   dial *334# via AllyMember, and route each button directly to its matching ledger fund.
                 </p>
+                {contributionCompliance.coverageSummary && (
+                  <div className="mt-1.5 inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/75 dark:bg-[#11261A] px-2.5 py-1 text-[11px] font-medium text-[#0E6B38] dark:text-[#6EE7A0]">
+                    <span>{contributionCompliance.coverageSummary}</span>
+                  </div>
+                )}
               </div>
               {!(currentUser.mpesaName || '').trim() && onOpenProfile && (
                 <button
@@ -2276,10 +2303,12 @@ export function MemberWorkspace({
               </div>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
               {quickWeeklyPaymentMeta.directUri ? (
                 <a
                   href={quickWeeklyPaymentMeta.directUri}
+                  target="_top"
+                  rel="noopener"
                   onClick={(e) => {
                     void handleQuickWeeklyTrigger(e);
                   }}
@@ -2342,6 +2371,21 @@ export function MemberWorkspace({
                   </div>
                 </div>
                 <Landmark className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0" />
+              </button>
+              <button
+                type="button"
+                onClick={() => openPaymentModal('growth')}
+                className="px-4 py-3 min-h-[54px] rounded-lg border border-emerald-300 dark:border-emerald-800/80 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/50 text-[#14231B] dark:text-[#EAF2EC] text-xs text-left flex items-center justify-between gap-2 cursor-pointer"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-semibold text-[#0E6B38] dark:text-[#6EE7A0]">
+                    Pay Growth Fund
+                  </div>
+                  <div className="text-[11px] text-[#4B5E52] dark:text-[#9DB0A2]">
+                    100% Group Growth Fund · Official Receipt
+                  </div>
+                </div>
+                <ArrowUpCircle className="w-4 h-4 text-[#0E6B38] dark:text-[#6EE7A0] shrink-0" />
               </button>
               <button
                 type="button"
@@ -2933,9 +2977,16 @@ export function MemberWorkspace({
                         {a.category} · Posted by {a.authorName} ({a.authorRole})
                         {a.publishedAtEatLabel ? ` · ${a.publishedAtEatLabel}` : ''}
                       </div>
-                      <p className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] line-clamp-2">
-                        {a.body}
-                      </p>
+                      <LinkifiedNoticeText
+                        text={a.body}
+                        onJoinConnectMeeting={onJoinConnectMeeting}
+                        className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] line-clamp-3 whitespace-pre-line"
+                      />
+                      <NoticeMeetingLinkBar
+                        text={a.body}
+                        onJoinConnectMeeting={onJoinConnectMeeting}
+                        compact
+                      />
                     </div>
                   ))}
                 </div>
@@ -4678,6 +4729,9 @@ export function MemberWorkspace({
                             setPayAmount(String(Math.max(1, Math.round(sug))));
                           }
                         }
+                      } else if (nextCat === 'growth') {
+                        setPayLoanId('');
+                        setPayNotes('Group Growth Fund contribution (100% Group Growth)');
                       }
                     }}
                     className="w-full px-3 py-2.5 min-h-[42px] rounded-lg border border-[#DCE5DC] dark:border-[#2A3D30] bg-white dark:bg-[#121F17] text-[#14231B] dark:text-[#EAF2EC]"
@@ -4685,6 +4739,7 @@ export function MemberWorkspace({
                     <option value="contribution">Weekly Contribution</option>
                     <option value="fine">Fines / Penalties</option>
                     <option value="loan_repayment">Loan Repayment</option>
+                    <option value="growth">Growth Fund (100% Group Growth)</option>
                     <option value="other">Other Approved Member Payment</option>
                   </select>
                 </div>
@@ -4969,6 +5024,26 @@ export function MemberWorkspace({
                           </div>
                         </div>
                       )}
+                      {payCategory === 'growth' && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                          <div className="p-2.5 rounded-lg bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] space-y-0.5">
+                            <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                              Your Member Dashboard
+                            </div>
+                            <div className="text-[#4B5E52] dark:text-[#9DB0A2]">
+                              +{formatKes(previewAmount)} Group Growth contribution recorded on your Statement &amp; Official Receipt issued.
+                            </div>
+                          </div>
+                          <div className="p-2.5 rounded-lg bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] space-y-0.5">
+                            <div className="font-semibold text-[#14231B] dark:text-[#EAF2EC]">
+                              Treasurer Dashboard
+                            </div>
+                            <div className="text-[#4B5E52] dark:text-[#9DB0A2]">
+                              +{formatKes(previewAmount)} posted 100% directly to the Group Growth Fund ledger.
+                            </div>
+                          </div>
+                        </div>
+                      )}
                       {payCategory === 'other' && (
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
                           <div className="p-2.5 rounded-lg bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] space-y-0.5">
@@ -5044,8 +5119,11 @@ export function MemberWorkspace({
                   {modalPayMeta.canLaunchDirectly && modalPayMeta.directUri ? (
                     <a
                       href={modalPayMeta.directUri}
-                      onClick={() => {
-                        void persistModalPaymentRequest({ skipBrowserLaunch: true });
+                      target="_top"
+                      rel="noopener"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        void persistModalPaymentRequest({ skipBrowserLaunch: false });
                       }}
                       className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white text-xs font-semibold cursor-pointer"
                     >
@@ -5202,9 +5280,11 @@ export function MemberWorkspace({
                           ? 'penalty_income'
                           : activePaymentRequest.category === 'loan_repayment'
                             ? 'loan_repayment'
-                            : activePaymentRequest.notes?.includes('[Target: Individual Savings]')
-                              ? 'individual_savings'
-                              : 'group_growth',
+                            : activePaymentRequest.category === 'growth'
+                              ? 'group_growth'
+                              : activePaymentRequest.notes?.includes('[Target: Individual Savings]')
+                                ? 'individual_savings'
+                                : 'group_growth',
                     amountKes: activePaymentRequest.amountKes,
                     simSlot: activePaymentRequest.selectedSimSlot,
                     treasurerPhone:
@@ -5290,6 +5370,8 @@ export function MemberWorkspace({
                       <>
                         <a
                           href={retryUri}
+                          target="_top"
+                          rel="noopener"
                           onClick={() => {
                             markExternalAppLaunchWindow(600_000);
                             if (activePaymentRequest.id) {
@@ -5540,21 +5622,36 @@ export function MemberWorkspace({
                 <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 space-y-2">
                   <div className="font-bold text-xs text-[#0E6B38] dark:text-[#6EE7A0] flex items-center gap-1.5">
                     <Smartphone className="w-3.5 h-3.5 shrink-0" />
-                    <span>{PAYMENT_PREPARING_MESSAGE}</span>
+                    <span>
+                      {payBusy
+                        ? 'Saving payment request to Firestore...'
+                        : PAYMENT_PREPARING_MESSAGE}
+                    </span>
                   </div>
                   <p className="text-[#4B5E52] dark:text-[#9DB0A2]">
-                    Syncing request <span className="font-mono-num font-semibold">{activeRequestId}</span>{' '}
-                    to Firestore for AllyMember (*334#). Keep this page open while the AllyMember overlay prepares your transfer.
+                    {payBusy ? (
+                      <>
+                        Writing request <span className="font-mono-num font-semibold">{activeRequestId}</span>{' '}
+                        to Firestore before launching AllyMember (*334#). Do not close this tab yet.
+                      </>
+                    ) : (
+                      <>
+                        Saved request <span className="font-mono-num font-semibold">{activeRequestId}</span>{' '}
+                        in Firestore for AllyMember (*334#). If AllyMember did not open automatically, tap the button below.
+                      </>
+                    )}
                   </p>
                 </div>
-                {modalPayMeta.directUri || quickWeeklyPaymentMeta.directUri ? (
+                {!payBusy && confirmedPayUriByReqId[activeRequestId] ? (
                   <a
-                    href={modalPayMeta.directUri || quickWeeklyPaymentMeta.directUri}
+                    href={confirmedPayUriByReqId[activeRequestId]}
+                    target="_top"
+                    rel="noopener"
                     onClick={() => markExternalAppLaunchWindow(600_000)}
                     className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold text-center"
                   >
                     <Smartphone className="w-4 h-4 shrink-0" />
-                    <span>Dial *334# via AllyMember</span>
+                    <span>Open AllyMember &amp; Dial *334#</span>
                     <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                   </a>
                 ) : null}

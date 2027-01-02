@@ -126,42 +126,66 @@ export const TreasuryApprovalsPanel: React.FC<TreasuryApprovalsPanelProps> = ({
         ) : (
           <div className="mt-3 space-y-3">
             {withdrawals.map((cmd) => {
+              const chairStatus = cmd.chairpersonDecision?.status || 'pending';
+              const secStatus = cmd.secretaryDecision?.status || 'pending';
+              const roleNeedsDecision =
+                currentUser.role === 'chairperson'
+                  ? chairStatus === 'pending'
+                  : currentUser.role === 'secretary'
+                    ? secStatus === 'pending'
+                    : currentUser.role === 'admin'
+                      ? (chairStatus === 'pending' && cmd.chairpersonDecision?.uid !== currentUser.uid) ||
+                        (secStatus === 'pending' && cmd.chairpersonDecision?.uid !== currentUser.uid)
+                      : false;
               const canAct =
                 (isChairperson || isSecretary) &&
                 cmd.status === 'AWAITING_APPROVAL' &&
-                cmd.requestedByUid !== currentUser.uid;
+                cmd.requestedByUid !== currentUser.uid &&
+                roleNeedsDecision;
+              const alreadyVoted =
+                cmd.status === 'AWAITING_APPROVAL' &&
+                cmd.requestedByUid !== currentUser.uid &&
+                !roleNeedsDecision;
               return (
-                <div key={cmd.commandId} className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs">
+                <div key={cmd.commandId} className="rounded-xl border border-slate-200 dark:border-[#2A3D30] bg-slate-50 dark:bg-[#132018] p-3.5 text-xs">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div>
-                      <div className="font-mono text-[11px] font-bold text-slate-800">
+                      <div className="font-mono text-[11px] font-bold text-slate-800 dark:text-[#EAF2EC]">
                         {cmd.commandId}
                       </div>
-                      <div className="mt-0.5 text-sm font-bold text-slate-900">
+                      <div className="mt-0.5 text-sm font-bold text-slate-900 dark:text-[#EAF2EC]">
                         {formatKes(cmd.amountKes)}
                       </div>
-                      <div className="mt-0.5 text-slate-600">{cmd.purpose}</div>
-                      <div className="mt-1 text-[11px] text-slate-500">
+                      <div className="mt-0.5 text-slate-600 dark:text-[#9DB0A2]">
+                        Reason: {cmd.purpose}
+                      </div>
+                      <div className="mt-1 text-[11px] text-slate-500 dark:text-[#9DB0A2]">
                         Requested by: {cmd.requestedByName} • Expires: {cmd.expiresAtIso.slice(0, 16).replace('T', ' ')}
                       </div>
                     </div>
-                    <span className="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-800">
+                    <span className="rounded-md border border-slate-300 dark:border-[#2A3D30] bg-white dark:bg-[#18271D] px-2 py-0.5 text-[11px] font-bold text-slate-800 dark:text-[#EAF2EC]">
                       {cmd.status}
                     </span>
                   </div>
 
                   <div className="mt-2 grid grid-cols-2 gap-2 text-[11px]">
-                    <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
-                      Chairperson: <strong className="uppercase">{cmd.chairpersonDecision?.status || 'pending'}</strong>
+                    <div className="rounded-lg border border-slate-200 dark:border-[#2A3D30] bg-white dark:bg-[#18271D] px-2.5 py-1.5 text-slate-800 dark:text-[#EAF2EC]">
+                      Chairperson: <strong className="uppercase">{chairStatus}</strong>
                     </div>
-                    <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
-                      Secretary: <strong className="uppercase">{cmd.secretaryDecision?.status || 'pending'}</strong>
+                    <div className="rounded-lg border border-slate-200 dark:border-[#2A3D30] bg-white dark:bg-[#18271D] px-2.5 py-1.5 text-slate-800 dark:text-[#EAF2EC]">
+                      Secretary: <strong className="uppercase">{secStatus}</strong>
                     </div>
                   </div>
 
                   {cmd.authorizationId && (
-                    <div className="mt-1.5 font-mono text-[11px] text-emerald-700">
-                      Auth ID: {cmd.authorizationId}
+                    <div className="mt-1.5 font-mono text-[11px] text-emerald-700 dark:text-[#6EE7A0]">
+                      Auth ID: {cmd.authorizationId} — Ready for Treasurer *334# withdrawal overlay
+                    </div>
+                  )}
+
+                  {alreadyVoted && (
+                    <div className="mt-2 rounded-lg border border-sky-200 dark:border-sky-800/60 bg-sky-50 dark:bg-[#10222E] px-2.5 py-1.5 text-[11px] text-sky-900 dark:text-sky-200">
+                      Your decision has been recorded. Waiting for the second officer to approve or reject.
                     </div>
                   )}
 
@@ -174,22 +198,22 @@ export const TreasuryApprovalsPanel: React.FC<TreasuryApprovalsPanelProps> = ({
                         onChange={(e) =>
                           setNotesById((prev) => ({ ...prev, [cmd.commandId]: e.target.value }))
                         }
-                        className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                        className="flex-1 rounded-lg border border-slate-300 dark:border-[#2A3D30] bg-white dark:bg-[#121F17] px-3 py-1.5 text-xs text-slate-900 dark:text-[#EAF2EC]"
                       />
                       <button
                         type="button"
                         disabled={busyId === cmd.commandId}
                         onClick={() => handleWithdrawalDecision(cmd, 'approved')}
-                        className="inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                        className="inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
                       >
                         <CheckCircle2 className="h-3.5 w-3.5" />
-                        Approve Exact Amount
+                        Approve
                       </button>
                       <button
                         type="button"
                         disabled={busyId === cmd.commandId}
                         onClick={() => handleWithdrawalDecision(cmd, 'rejected')}
-                        className="inline-flex items-center justify-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                        className="inline-flex items-center justify-center gap-1 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
                       >
                         <XCircle className="h-3.5 w-3.5" />
                         Reject

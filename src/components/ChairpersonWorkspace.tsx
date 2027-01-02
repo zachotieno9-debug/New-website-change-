@@ -44,6 +44,7 @@ import type {
 } from '../types/portal';
 import type {
   ReversalRequestRecord,
+  TreasuryAccountRecord,
   TreasuryCommandRecord,
 } from '../types/portal';
 import { resolveOfficialTreasurerPhone } from '../lib/savaDirectory';
@@ -65,6 +66,7 @@ import { formatWhatsAppMinutes } from '../lib/minutesGenerator';
 import {
   EXCLUDED_DUPLICATE_MEMBER_REASON,
   filterCountedApprovedMembers,
+  getExcludedMemberReason,
   isExcludedDuplicateMemberAccount,
 } from '../lib/memberVisibility';
 import {
@@ -144,6 +146,7 @@ interface ChairpersonWorkspaceProps {
     tick: number;
   };
   reversalRequests?: ReversalRequestRecord[];
+  treasuryAccounts?: TreasuryAccountRecord[];
   treasuryCommands?: TreasuryCommandRecord[];
 }
 
@@ -178,6 +181,7 @@ export function ChairpersonWorkspace({
   focusAttendanceTick,
   focusSubTab,
   reversalRequests = [],
+  treasuryAccounts = [],
   treasuryCommands = [],
 }: ChairpersonWorkspaceProps) {
   const [subTab, setSubTab] = useState<
@@ -941,9 +945,16 @@ export function ChairpersonWorkspace({
           </div>
         </div>
         <div className="bg-white dark:bg-[#18271D] border border-[#DCE5DC] dark:border-[#2A3D30] rounded-xl p-4 sm:p-5">
-          <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">M-Shwari Holding (Manual)</div>
+          <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2]">M-Shwari Storage (Synced)</div>
           <div className="font-mono-num text-2xl font-bold text-[#14231B] dark:text-[#EAF2EC] mt-1.5">
-            {formatKes(financialOversight.manualMshwariHoldingsKes)}
+            {(() => {
+              const mshwari = treasuryAccounts.find((a) => a.accountId === 'mshwari_savings');
+              return formatKes(
+                mshwari?.hasConfirmedBalance
+                  ? mshwari.confirmedBalanceKes
+                  : financialOversight.manualMshwariHoldingsKes
+              );
+            })()}
           </div>
           <div className="text-xs text-[#4B5E52] dark:text-[#9DB0A2] mt-1">
             Outstanding loans: {formatKes(financialOversight.totalOutstandingLoansKes)}
@@ -996,6 +1007,33 @@ export function ChairpersonWorkspace({
           </button>
         ))}
       </div>
+
+      {treasuryCommands.some(
+        (c) => c.commandType === 'WITHDRAW_FROM_MSHWARI' && c.status === 'AWAITING_APPROVAL'
+      ) &&
+        subTab !== 'treasury_approvals' && (
+          <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-[#241B0D] border border-amber-300 dark:border-amber-800/70 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950 dark:text-amber-100">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-[#A56D0A] dark:text-[#FBBF24] mt-0.5" />
+              <div>
+                <strong>M-Shwari Withdrawal Approval Needed:</strong>{' '}
+                {
+                  treasuryCommands.filter(
+                    (c) => c.commandType === 'WITHDRAW_FROM_MSHWARI' && c.status === 'AWAITING_APPROVAL'
+                  ).length
+                }{' '}
+                request(s) awaiting your Approve or Reject decision.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSubTab('treasury_approvals')}
+              className="px-3.5 py-2 rounded-lg bg-[#0E6B38] hover:bg-[#0B572D] text-white font-semibold cursor-pointer"
+            >
+              Approve / Reject Now
+            </button>
+          </div>
+        )}
 
       {errMsg && (
         <div className="p-3.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-900 dark:text-red-200 flex items-center gap-2">
@@ -1370,7 +1408,7 @@ export function ChairpersonWorkspace({
                       </div>
                       {isExcludedDuplicateMemberAccount(u) && (
                         <div className="inline-flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 text-[11px] font-semibold text-[#A56D0A] dark:text-[#FBBF24]">
-                          {EXCLUDED_DUPLICATE_MEMBER_REASON}
+                          {getExcludedMemberReason(u) || EXCLUDED_DUPLICATE_MEMBER_REASON}
                         </div>
                       )}
                     </div>
@@ -3302,7 +3340,12 @@ export function ChairpersonWorkspace({
               paymentRequests={paymentRequests}
               treasurerSubmissions={treasurerSubmissions}
               groupConfig={groupConfig}
-              manualMshwariHoldingsKes={financialOversight.manualMshwariHoldingsKes}
+              manualMshwariHoldingsKes={(() => {
+                const mshwari = treasuryAccounts.find((a) => a.accountId === 'mshwari_savings');
+                return mshwari?.hasConfirmedBalance
+                  ? mshwari.confirmedBalanceKes
+                  : financialOversight.manualMshwariHoldingsKes;
+              })()}
               currentWeekMondayIso={clockState.mondayIso}
             />
 

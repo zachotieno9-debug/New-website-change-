@@ -197,11 +197,13 @@ export async function saveStoredAgenda(params: {
   const title = params.title.trim().slice(0, 140);
   const date = params.date.trim().slice(0, 16);
   const meetingNumber = params.meetingNumber.trim().slice(0, 32);
-  if (!title) throw new Error('Agenda title is required.');
+  if (title.length < 2) throw new Error('Agenda title must be at least 2 characters.');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     throw new Error('Enter a valid meeting date (YYYY-MM-DD).');
   }
-  if (!meetingNumber) throw new Error('Meeting code/number is required.');
+  if (meetingNumber.length < 2) {
+    throw new Error('Meeting code/number must be at least 2 characters.');
+  }
 
   const cleanPoints = params.agendaPoints
     .map((p) => p.trim().slice(0, 300))

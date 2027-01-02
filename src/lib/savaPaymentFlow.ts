@@ -6,6 +6,7 @@ export type SavaPaymentGuideStep =
   | 'weekly_custom_amount'
   | 'select_penalty_type'
   | 'custom_other_amount'
+  | 'custom_growth_amount'
   | 'custom_loan_amount';
 
 export interface SavaPaymentGuidePayload {
@@ -128,7 +129,8 @@ export function evaluateSavaPaymentEntry(params: {
   const mentionsContribution = /\b(weekly|contribution|contribute|mchango|dues)\b/.test(q);
   const mentionsFine = /\b(fine|fines|penalty|penalties|late|absence|absent|inattendance|in[\s-]+attendance|missed\s+meeting)\b/.test(q);
   const mentionsLoan = /\b(loan|repay|repayment|installment)\b/.test(q);
-  const mentionsOther = /\b(savings|growth|other|extra|top\s*up|deposit)\b/.test(q);
+  const mentionsGrowth = /\b(growth|group\s+growth|growth\s+fund)\b/.test(q);
+  const mentionsOther = /\b(savings|other|extra|top\s*up|deposit)\b/.test(q);
 
   // 1. Penalty / Fine — STRICTLY FIXED (never customizable)
   if (mentionsFine) {
@@ -231,7 +233,26 @@ export function evaluateSavaPaymentEntry(params: {
     };
   }
 
-  // 4. Other / Savings Deposit
+  // 4. Group Growth Fund (100% Group Growth)
+  if (mentionsGrowth) {
+    if (explicitAmount !== null && explicitAmount >= 10) {
+      return {
+        kind: 'ready',
+        category: 'growth',
+        amountKes: explicitAmount,
+        notes: 'Group Growth Fund contribution via SAVA *334#',
+        immediateAllowed: true,
+      };
+    }
+    return {
+      kind: 'ask_amount',
+      guide: { ...base, step: 'custom_growth_amount', category: 'growth' },
+      promptText:
+        'Please enter the amount (in KSh) you would like to pay toward the Group Growth Fund via AllyMember (*334#):',
+    };
+  }
+
+  // 5. Other / Savings Deposit
   if (mentionsOther) {
     if (explicitAmount !== null && explicitAmount >= 10) {
       return {
@@ -339,7 +360,24 @@ export function advanceSavaPaymentGuide(
             : 'Please enter the loan repayment amount (in KSh) you want to pay via AllyMember (*334#):',
       };
     }
-    if (/\b(savings|growth|other|extra|top\s*up|deposit)\b/.test(q)) {
+    if (/\b(growth|group\s+growth|growth\s+fund)\b/.test(q)) {
+      if (explicitAmount !== null && explicitAmount >= 10) {
+        return {
+          kind: 'ready',
+          category: 'growth',
+          amountKes: explicitAmount,
+          notes: 'Group Growth Fund contribution via SAVA *334#',
+          immediateAllowed: true,
+        };
+      }
+      return {
+        kind: 'ask_amount',
+        guide: { ...guide, step: 'custom_growth_amount', category: 'growth', resolved: false },
+        promptText:
+          'Please enter the amount (in KSh) you would like to pay toward the Group Growth Fund via AllyMember (*334#):',
+      };
+    }
+    if (/\b(savings|other|extra|top\s*up|deposit)\b/.test(q)) {
       if (explicitAmount !== null && explicitAmount >= 10) {
         return {
           kind: 'ready',
@@ -448,9 +486,17 @@ export function advanceSavaPaymentGuide(
     return { kind: 'none' };
   }
 
-  if (guide.step === 'custom_loan_amount' || guide.step === 'custom_other_amount') {
+  if (
+    guide.step === 'custom_loan_amount' ||
+    guide.step === 'custom_other_amount' ||
+    guide.step === 'custom_growth_amount'
+  ) {
     const category: PaymentCategory =
-      guide.step === 'custom_loan_amount' ? 'loan_repayment' : 'other';
+      guide.step === 'custom_loan_amount'
+        ? 'loan_repayment'
+        : guide.step === 'custom_growth_amount'
+          ? 'growth'
+          : 'other';
     if (explicitAmount !== null && explicitAmount >= 10) {
       return {
         kind: 'ready',
@@ -459,7 +505,9 @@ export function advanceSavaPaymentGuide(
         notes:
           category === 'loan_repayment'
             ? 'Loan repayment via SAVA *334#'
-            : 'Voluntary group/savings deposit via SAVA *334#',
+            : category === 'growth'
+              ? 'Group Growth Fund contribution via SAVA *334#'
+              : 'Voluntary group/savings deposit via SAVA *334#',
         immediateAllowed: true,
       };
     }

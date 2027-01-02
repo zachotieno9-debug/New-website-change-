@@ -166,7 +166,12 @@ export function buildTreasurerWeeklyStandingsDraft(params: {
 }): TreasurerStandingsDraftPayload {
   const effectiveConfig = normalizeEffectiveGroupConfig(params.groupConfig);
   const statuses = params.approvedMembers.map((m) => {
-    const weekly = computeWeeklyContributionStatus(m.uid, params.contributions, effectiveConfig);
+    const weekly = computeWeeklyContributionStatus(
+      m.uid,
+      params.contributions,
+      effectiveConfig,
+      params.transactions
+    );
     const summary = computeMemberFinancialSummary(
       m.uid,
       params.transactions,
@@ -175,13 +180,19 @@ export function buildTreasurerWeeklyStandingsDraft(params: {
       params.repayments,
       params.attendanceRecords
     );
+    const weeklyTarget = Math.max(1, effectiveConfig.weeklyContributionKes || 200);
+    const fullWeeksCovered = Math.floor(weekly.totalPostedKes / weeklyTarget + 1e-9);
+    const partialCarryKes = Math.round((weekly.totalPostedKes - fullWeeksCovered * weeklyTarget) * 100) / 100;
     const unpaidPenaltyKes = Math.max(0, summary.penaltiesAssessedKes - summary.penaltiesPaidKes);
     const missingThisWeekKes = weekly.paidThisWeek
       ? 0
-      : Math.max(0, effectiveConfig.weeklyContributionKes - weekly.paidThisWeekKes);
+      : partialCarryKes > 0 && fullWeeksCovered === Math.max(0, weekly.weekNumber - 1)
+        ? Math.max(0, Math.round((weeklyTarget - partialCarryKes) * 100) / 100)
+        : Math.max(0, weeklyTarget - weekly.paidThisWeekKes);
     return {
       member: m,
       weekly,
+      partialCarryKes,
       unpaidPenaltyKes,
       missingThisWeekKes,
     };
@@ -201,7 +212,7 @@ export function buildTreasurerWeeklyStandingsDraft(params: {
     ``,
     `*PAID (${paid.length}):* ${
       paid.length > 0
-        ? paid.map((p) => `${p.member.displayName} (${formatKes(p.weekly.paidThisWeekKes)})`).join(', ')
+        ? paid.map((p) => `${p.member.displayName} (${formatKes(p.weekly.paidThisWeekKes || effectiveConfig.weeklyContributionKes)})`).join(', ')
         : 'None yet'
     }`,
     ``,
@@ -209,7 +220,10 @@ export function buildTreasurerWeeklyStandingsDraft(params: {
       unpaid.length > 0
         ? unpaid
             .map((u) => {
-              const parts = [`Behind ${formatKes(u.weekly.behindKes)}`];
+              const parts =
+                u.partialCarryKes > 0
+                  ? [`Remaining ${formatKes(u.missingThisWeekKes)} (after ${formatKes(u.partialCarryKes)} carry)`]
+                  : [`Behind ${formatKes(u.weekly.behindKes)}`];
               if (u.unpaidPenaltyKes > 0) parts.push(`Fine ${formatKes(u.unpaidPenaltyKes)}`);
               return `${u.member.displayName} (${parts.join(', ')})`;
             })
@@ -864,7 +878,7 @@ export function runLocalSavaEngine(input: SavaLocalEngineInput): SavaEngineResul
         `- Net Cash Flow Closing Balance: ${formatKes(rep.closingBalanceKes)}`,
         `- Individual Savings Pool (${effectiveConfig.savingsPercentage}%): ${formatKes(rep.totalIndividualSavingsPoolKes)}`,
         `- Group Growth Fund (${effectiveConfig.growthPercentage}%): ${formatKes(rep.totalGroupGrowthFundKes)}`,
-        `- Manual M-Shwari Holdings: ${formatKes(rep.manualMshwariHoldingsKes)} (Manually recorded by Treasurer; external Safaricom/bank API sync is not enabled.)`,
+        `- M-Shwari Storage Holdings: ${formatKes(rep.manualMshwariHoldingsKes)} (Live confirmed balance syncs automatically via Allies Treasurer *334# / SMS on the Treasurer Daily Cash Desk.)`,
         `- Total Outstanding Loans: ${formatKes(rep.totalOutstandingLoansKes)}`,
         `- Penalty Income Paid: ${formatKes(rep.totalPenaltyIncomeKes)} | Interest Income: ${formatKes(rep.totalInterestIncomeKes)} | Expenses: ${formatKes(rep.totalGroupExpensesKes)}`,
       ].join('\n'),
@@ -1124,7 +1138,7 @@ export function runLocalSavaEngine(input: SavaLocalEngineInput): SavaEngineResul
         `- Minutes Awaiting Chairperson Sign-Off: ${pendingMinutes.length}`,
         `- Loans Awaiting Final Chairperson Decision: ${pendingLoans.length}`,
         `- Savings + Growth Oversight Pool: ${formatKes(rep.totalIndividualSavingsPoolKes + rep.totalGroupGrowthFundKes)}`,
-        `- Manual M-Shwari Holdings: ${formatKes(rep.manualMshwariHoldingsKes)} (non-verified manual log)`,
+        `- M-Shwari Storage (Ledger): ${formatKes(rep.manualMshwariHoldingsKes)} (Synced external M-Shwari balance appears on Treasurer Daily Cash Desk)`,
         `- Audit Log Entries Loaded: ${input.auditLogs.length}`,
       ].join('\n'),
       status: 'answered',
